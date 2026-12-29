@@ -1,0 +1,60 @@
+# Engram
+
+An independent, clean-room, open-source Markdown notes app for **macOS, iPhone, and iPad**, written **100% in Swift** (SwiftUI + AppKit/UIKit + pure TextKit 2).
+
+## Highlights
+
+- **Universal Apple Native (macOS 15+, iOS/iPadOS 18+)**:
+  - **macOS**: 3-pane unified-chrome layout (`⌃1`/`⌃2`/`⌃3`), floating `BIU` formatting bar, detached floating note windows, split editor, Quick Capture, Vim mode, and native Bear-style Settings.
+  - **iPhone & iPad**: Fluid horizontal slide-over dark sidebar + push editor on iPhone, adaptive 3-column layout on iPad, thumb-reachable floating compose button (long-press for New Note, Daily Note, or Canvas), custom themed keyboard formatting bar with Undo/Redo, and right-edge swipe for Note Info / TOC / Backlinks.
+- **Pure TextKit 2 Live Markdown Editor**: Canonical Markdown storage with **Hide / Dim / Show Markdown**, reveal-on-touch syntax, clickable checkboxes, multi-level bullets, 5 Callout cards (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`), syntax-highlighted code blocks, LaTeX math blocks, Mermaid diagrams, interactive grid tables, horizontal rules, tag pills, section & list folding, Typewriter Mode, Read-Only Mode, and clean raw-Markdown clipboard export.
+- **Organization & Knowledge Graph**:
+  - Nested `#tags` & `#multi word tags#`, auto-matched & customizable SF Symbol **TagCons**, **Tag as Workspace**, global & per-tag pinning, Saved Searches, 3 note-list densities, circular todo rings, and **YAML Frontmatter Properties + Table View**.
+  - Wiki-links (`[[Note]]`, `[[Note#Heading]]`, `[[Note|Alias]]`), note transclusion embeds (`![[Note]]`), live Backlinks & Unlinked Mentions, interactive **Knowledge Graph**, **Spatial Canvas**, Daily Notes, and Templates.
+- **Full-Text Search (SQLite3 + FTS5)**: Full operator syntax (`#tag`, `!#tag`, `#tag/*`, `#*/sub`, `OR`, `"phrase"`, `-exclude`, `@todo`, `@done`, `@task`, `@today`, `@yesterday`, `@lastXdays`, `@date(...)`, `@cdate(...)`, `@pinned`, `@untagged`, `@locked`, `@readonly`, `@code`, `@wikilinks`, `@backlinks`, `@title`, `@ocr`, `@images`, `@attachments`, `@pdf`, `@audio`, `@sketch`).
+- **Attachments, Media & On-Device Intelligence**: Content-addressed SHA-256 blob store, resizable inline images (`{width=N}`), animated GIFs, inline PDFKit previews, AVKit video cards, Quick Look, inline **Sketch Canvas**, **Voice Recorder + on-device Speech transcription**, and background **Apple Vision OCR + PDF text indexing** with match highlight overlays.
+- **Privacy & Encryption**: Zero-knowledge Note Password (PBKDF2-HMAC-SHA512 + CryptoKit ChaCha20-Poly1305) sealing both note text and attachment blobs, FTS5/WAL plaintext scrubbing, multi-key keyring sync safety, Keychain + Face ID / Touch ID unlock, and auto-lock timeout.
+- **Real-Time Sync (iCloud CloudKit + Linked Folder / Obsidian Vault Mirror)**:
+  - **Native CloudKit (`CKSyncEngine` + APNs silent push)**: Private database, custom `EngramZone`, ADP-compatible `encryptedValues`, `CKAsset` overflow for large notes & attachments, multi-record sync (`ENNote`, `ENVaultKey`, `ENTag`, `ENAttachment`), and near-instant cross-device updates.
+  - **Two-Way Linked Folder (Obsidian-compatible)**: Live file watcher + deterministic 3-way merge + frontmatter preservation + conflict copy comparison.
+  - **Folder Sync**: Snapshot exchange through iCloud Drive, Dropbox, or any local folder.
+- **Import, Export, Version History & Backup**: Export Markdown, TXT, TextBundle v2, HTML, RTF, DOCX, ePub 3, PDF (WebKit), and tag-as-folders. Import Markdown/TXT folders, Obsidian vaults, Bear `.bear2bk`, TextBundle/TextPack, HTML, Evernote `.enex`, Day One JSON, Drafts. Throttled encrypted version history and full `.engrambk` ZIP backup/restore.
+- **CLI, MCP Server & Apple Ecosystem**: Bundled `engram-cli`, native JSON-RPC **`engram-cli mcp-server`** (read-only default, `--allow-writes`, `--only-tags`, `--exclude-tags`, locked notes strictly excluded), `engram://` x-callback-url scheme, CoreSpotlight, Handoff, macOS Services, and 21 Siri / Shortcuts App Intents.
+
+## Build & Run
+
+```sh
+# Run the full Swift test suite (EngramCore, EngramSync, EngramEditor, EngramCLI)
+./Scripts/run-tests.sh
+
+# Generate Engram.xcodeproj from project.yml
+./Scripts/generate-project.sh
+
+# Build macOS Engram.app + bundled engram-cli
+./Scripts/build-app.sh
+
+# Build universal iPhone & iPad Engram.app (iOS Simulator)
+./Scripts/build-ios.sh
+
+# Regenerate all macOS & iOS AppIcon variants from Resources/IconMaster.png
+swift Scripts/generate-app-icon.swift
+```
+
+### Enabling Live iCloud CloudKit Sync
+Set your Apple Developer `DEVELOPMENT_TEAM` in [project.yml](project.yml) (and [Config/Signing.xcconfig](Config/Signing.xcconfig)), open `Engram.xcodeproj` in Xcode, and run:
+- **`EngramCloudKit`** scheme on macOS
+- **`EngramIOSCloudKit`** scheme on iPhone or iPad
+
+Both schemes configure CloudKit (`iCloud.com.zfleeman.engram`), silent push notifications (`aps-environment`), and App Groups automatically via Xcode automatic signing.
+
+### MCP Server Configuration (Claude / Cursor)
+```json
+{
+  "mcpServers": {
+    "engram": {
+      "command": "/path/to/Engram.app/Contents/MacOS/engram-cli",
+      "args": ["mcp-server"]
+    }
+  }
+}
+```

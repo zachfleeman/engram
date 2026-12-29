@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Clip to Engram</title>
+  <style>
+    :root {
+      --bg: #F8F6F1;
+      --surface: #FFFFFF;
+      --fg: #1F2126;
+      --muted: #656A75;
+      --border: rgba(27, 28, 32, 0.14);
+      --accent: #C84B31;
+      --accent-hover: #B33F27;
+      --segment-bg: rgba(27, 28, 32, 0.06);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1B1C20;
+        --surface: #25272C;
+        --fg: #F2F0EB;
+        --muted: #9FA5B1;
+        --border: rgba(255, 255, 255, 0.14);
+        --accent: #E0624A;
+        --accent-hover: #EB725B;
+        --segment-bg: rgba(255, 255, 255, 0.08);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 348px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .brand-bar {
+      width: 5px;
+      height: 15px;
+      border-radius: 3px;
+      background: var(--accent);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .modes {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 3px;
+      border-radius: 8px;
+      background: var(--segment-bg);
+      margin-bottom: 10px;
+    }
+
+    .mode-btn {
+      border: none;
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      background: transparent;
+      cursor: pointer;
+    }
+
+    .mode-btn.active {
+      background: var(--surface);
+      color: var(--fg);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    }
+
+    .mode-btn:disabled {
+      opacity: 0.42;
+      cursor: default;
+    }
+
+    .field {
+      margin-bottom: 8px;
+    }
+
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    input, textarea {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 12.5px;
+      padding: 7px 9px;
+      outline: none;
+    }
+
+    input:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+
+    textarea {
+      min-height: 126px;
+      resize: vertical;
+      line-height: 1.45;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+    }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    #status {
+      font-size: 11.5px;
+      color: var(--muted);
+      min-height: 16px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    #status.error {
+      color: var(--accent);
+    }
+
+    #save-btn {
+      border: none;
+      border-radius: 7px;
+      padding: 7px 14px;
+      background: var(--accent);
+      color: #FFFFFF;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    #save-btn:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    #save-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand-bar"></div>
+    <h1>Clip to Engram</h1>
+  </header>
+
+  <div class="modes" role="tablist" aria-label="Clip mode">
+    <button type="button" class="mode-btn active" data-mode="article">Article</button>
+    <button type="button" class="mode-btn" data-mode="selection" id="selection-btn">Selection</button>
+    <button type="button" class="mode-btn" data-mode="bookmark">Bookmark</button>
+  </div>
+
+  <div class="field">
+    <label for="title-input">Title</label>
+    <input id="title-input" type="text" placeholder="Note title" autocomplete="off">
+  </div>
+
+  <div class="field">
+    <label for="tags-input">Tags</label>
+    <input id="tags-input" type="text" placeholder="web-clips, reading" autocomplete="off">
+  </div>
+
+  <div class="field">
+    <label for="body-input">Markdown</label>
+    <textarea id="body-input" placeholder="Extracting page content…"></textarea>
+  </div>
+
+  <div class="footer">
+    <span id="status"></span>
+    <button type="button" id="save-btn">Save to Engram</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

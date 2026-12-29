@@ -1,0 +1,198 @@
+import Foundation
+import EngramCore
+import EngramSync
+
+@main
+struct EngramCLIMain {
+    static func main() async {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard let command = args.first else {
+            printUsage()
+            return
+        }
+
+        if command == "--version" || command == "-v" {
+            print("engram-cli \(EngramCoreVersion.current)")
+            return
+        }
+        if command == "--help" || command == "-h" || command == "help" {
+            printUsage()
+            return
+        }
+
+        do {
+            let engine = try EngramEngine(dataDirectory: EngramEngine.defaultDataDirectory(), origin: "cli", runMigrations: true)
+            let rest = Array(args.dropFirst())
+
+            switch command {
+            case "mcp", "mcp-server":
+                let allowWrites = rest.contains("--allow-writes")
+                let onlyTags = optionValue("--only-tags", in: rest)?.split(separator: ",").map(String.init) ?? []
+                let excludeTags = optionValue("--exclude-tags", in: rest)?.split(separator: ",").map(String.init) ?? []
+                let server = MCPServer(engine: engine, options: .init(allowWrites: allowWrites, onlyTags: onlyTags, excludeTags: excludeTags))
+                await server.runStdioLoop()
+
+            case "search":
+                let asJSON = rest.contains("--json")
+                let queryStr = rest.filter { $0 != "--json" }.joined(separator: " ")
+                let results = try await engine.reader.listNotes(section: .notes, searchQuery: SearchQuery.parse(queryStr))
+                if asJSON {
+                    let data = try JSONEncoder().encode(results)
+                    print(String(decoding: data, as: UTF8.self))
+                } else {
+                    for r in results {
+                        print("\(r.id)\t\(r.displayTitle)")
+                    }
+                }
+
+            case "read":
+                guard let key = rest.first else { throw EngramError.invalidQuery("Usage: engram-cli read <id-or-title>") }
+                guard let note = try await resolveNote(key, engine: engine) else { throw EngramError.noteNotFound(key) }
+                guard !note.locked else { throw EngramError.noteLocked(note.id) }
+                print(note.body)
+
+            case "create":
+                let title = optionValue("--title", in: rest)
+                let tag = optionValue("--tag", in: rest)
+                let bodyParts = stripOptions(rest, valueFlags: ["--title", "--tag"])
+                var body = bodyParts.joined(separator: " ")
+                if body == "-" {
+                    body = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+                }
+                if let title, !title.isEmpty, !body.hasPrefix("# ") {
+                    body = "# \(title)\n\n" + body
+                }
+                let created = try await engine.writer.createNote(body: body, initialTag: tag)
+                print(created.id)
+
+            case "append", "prepend":
+                guard rest.count >= 2 else { throw EngramError.invalidQuery("Usage: engram-cli \(command) <id-or-title> <text|->") }
+                guard let note = try await resolveNote(rest[0], engine: engine) else { throw EngramError.noteNotFound(rest[0]) }
+                guard !note.locked else { throw EngramError.noteLocked(note.id) }
+                var chunk = rest.dropFirst().joined(separator: " ")
+                if chunk == "-" {
+                    chunk = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+                }
+                let updated = (command == "prepend") ? (chunk + "\n" + note.body) : (note.body + "\n" + chunk)
+                _ = try await engine.writer.updateNoteBody(id: note.id, body: updated)
+                print("Updated \(note.id)")
+
+            case "tags":
+                let tags = try await engine.reader.listTags()
+                if rest.contains("--json") {
+                    let data = try JSONEncoder().encode(tags)
+                    print(String(decoding: data, as: UTF8.self))
+                } else {
+                    for t in tags { print("#\(t.path)\t(\(t.noteCount))") }
+                }
+
+            case "pin", "unpin", "archive", "unarchive", "trash", "restore":
+                guard let key = rest.first, let note = try await resolveNote(key, engine: engine) else {
+                    throw EngramError.noteNotFound(rest.first ?? "")
+                }
+                switch command {
+                case "pin": try await engine.writer.setPinned(id: note.id, pinned: true)
+                case "unpin": try await engine.writer.setPinned(id: note.id, pinned: false)
+                case "archive": try await engine.writer.setArchived(id: note.id, archived: true)
+                case "unarchive": try await engine.writer.setArchived(id: note.id, archived: false)
+                case "trash": try await engine.writer.setTrashed(id: note.id, trashed: true)
+                case "restore": try await engine.writer.setTrashed(id: note.id, trashed: false)
+                default: break
+                }
+                print("OK \(note.id)")
+
+            case "rename-tag":
+                guard rest.count >= 2 else { throw EngramError.invalidQuery("Usage: engram-cli rename-tag <old> <new>") }
+                let updated = try await engine.writer.renameTag(from: rest[0], to: rest[1])
+                print("Updated \(updated.count) note(s)")
+
+            case "delete-tag":
+                guard let tag = rest.first else { throw EngramError.invalidQuery("Usage: engram-cli delete-tag <tag>") }
+                let updated = try await engine.writer.deleteTag(tag)
+                print("Removed #\(tag) from \(updated.count) note(s)")
+
+            case "import":
+                guard let path = rest.first else { throw EngramError.invalidQuery("Usage: engram-cli import <folder>") }
+                let report = try await ImportAndBackupEngine.importFolder(at: URL(fileURLWithPath: path), into: engine)
+                print("Imported \(report.notesImported) notes, \(report.attachmentsImported) attachments.")
+
+            case "export":
+                guard let path = rest.first else { throw EngramError.invalidQuery("Usage: engram-cli export <dir> [--format md|txt|html|rtf|docx|epub|textbundle] [--tag name]") }
+                let formatStr = optionValue("--format", in: rest) ?? "md"
+                let format = ExportFormat(rawValue: formatStr) ?? .markdown
+                let tag = optionValue("--tag", in: rest)
+                let count = try await ExportEngine.exportTagHierarchy(engine: engine, tagPrefix: tag, to: URL(fileURLWithPath: path), format: format)
+                print("Exported \(count) note(s) to \(path)")
+
+            case "backup":
+                guard let path = rest.first else { throw EngramError.invalidQuery("Usage: engram-cli backup <dest.engrambk>") }
+                let manifest = try await ImportAndBackupEngine.createBackup(engine: engine, to: URL(fileURLWithPath: path))
+                print("Backed up \(manifest.noteCount) notes (\(manifest.lockedNoteCount) locked) to \(path)")
+
+            case "restore-backup":
+                guard let path = rest.first else { throw EngramError.invalidQuery("Usage: engram-cli restore-backup <file.engrambk>") }
+                let (count, safety) = try await ImportAndBackupEngine.restoreBackup(from: URL(fileURLWithPath: path), into: engine)
+                print("Restored \(count) notes (safety backup saved at \(safety.path))")
+
+            case "sync":
+                let folder = rest.first ?? FolderSyncAdapter.defaultICloudDriveURL().path
+                let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: folder))
+                var bases: [String: SyncNoteSnapshot] = [:]
+                let report = try await adapter.sync(engine: engine, baseSnapshots: &bases)
+                print("Sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+
+            default:
+                fputs("Unknown command: \(command)\n", stderr)
+                printUsage()
+                exit(1)
+            }
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func resolveNote(_ key: String, engine: EngramEngine) async throws -> Note? {
+        if let byID = try await engine.reader.fetchNote(id: key) { return byID }
+        return try await engine.reader.fetchNoteByTitle(key)
+    }
+
+    private static func optionValue(_ flag: String, in args: [String]) -> String? {
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    private static func stripOptions(_ args: [String], valueFlags: Set<String>) -> [String] {
+        var out: [String] = []
+        var i = 0
+        while i < args.count {
+            if valueFlags.contains(args[i]) {
+                i += 2
+            } else {
+                out.append(args[i])
+                i += 1
+            }
+        }
+        return out
+    }
+
+    private static func printUsage() {
+        print("""
+        engram-cli \(EngramCoreVersion.current) — Native macOS Engram CLI & MCP Server
+
+        Commands:
+          search <query> [--json]
+          read <id-or-title>
+          create [--title T] [--tag TAG] [body|-]
+          append|prepend <id-or-title> <text|->
+          tags [--json]
+          pin|unpin|archive|unarchive|trash|restore <id-or-title>
+          rename-tag <old> <new> | delete-tag <tag>
+          import <folder>
+          export <dir> [--format md|txt|html|rtf|docx|epub|textbundle] [--tag TAG]
+          backup <file.engrambk> | restore <file.engrambk>
+          sync [folder]
+          mcp-server [--allow-writes] [--only-tags a,b] [--exclude-tags c,d]
+        """)
+    }
+}

@@ -1,0 +1,263 @@
+name: Engram
+options:
+  bundleIdPrefix: com.zfleeman
+  deploymentTarget:
+    macOS: "15.0"
+    iOS: "18.0"
+  xcodeVersion: "27.3"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: 52D8QSC59S
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+configs:
+  Debug: debug
+  Release: release
+  CloudKit: debug
+
+targets:
+  # MARK: - macOS Frameworks & App
+
+  EngramCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/EngramCore
+    settings:
+      base:
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        ENABLE_HARDENED_RUNTIME: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.core
+        OTHER_LDFLAGS: "-lsqlite3"
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  EngramSync:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/EngramSync
+    dependencies:
+      - target: EngramCore
+    settings:
+      base:
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        ENABLE_HARDENED_RUNTIME: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.sync
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  EngramEditor:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/EngramEditor
+    dependencies:
+      - target: EngramCore
+    settings:
+      base:
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        ENABLE_HARDENED_RUNTIME: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.editor
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  Engram:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/EngramApp
+      - path: Resources/Assets.xcassets
+      - path: Resources/Fonts
+        buildPhase: resources
+        type: folder
+      - path: Resources/Themes
+        buildPhase: resources
+        type: folder
+    dependencies:
+      - target: EngramCore
+      - target: EngramSync
+      - target: EngramEditor
+      - target: engram-cli
+        embed: true
+        copy:
+          destination: executables
+      - sdk: AppIntents.framework
+      - sdk: CoreSpotlight.framework
+      - sdk: WebKit.framework
+      - sdk: CloudKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: Speech.framework
+      - sdk: PDFKit.framework
+      - sdk: AVKit.framework
+      - sdk: QuickLookUI.framework
+      - sdk: LinkPresentation.framework
+    settings:
+      base:
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        ENABLE_HARDENED_RUNTIME: YES
+        INFOPLIST_FILE: Resources/Info.plist
+        PRODUCT_NAME: Engram
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        COMBINE_HIDPI_IMAGES: YES
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Resources/EngramLocal.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Resources/EngramCloudKit.entitlements
+        CloudKit:
+          CODE_SIGN_ENTITLEMENTS: Resources/EngramCloudKit.entitlements
+
+  engram-cli:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/EngramCLI
+    dependencies:
+      - target: EngramCore
+      - target: EngramSync
+    settings:
+      base:
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        ENABLE_HARDENED_RUNTIME: YES
+        PRODUCT_NAME: engram-cli
+        OTHER_LDFLAGS: "-lsqlite3"
+
+  # MARK: - Universal iOS & iPadOS Frameworks & App
+
+  EngramCoreIOS:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/EngramCore
+    settings:
+      base:
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_NAME: EngramCore
+        PRODUCT_MODULE_NAME: EngramCore
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.ios.core
+        OTHER_LDFLAGS: "-lsqlite3"
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  EngramSyncIOS:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/EngramSync
+    dependencies:
+      - target: EngramCoreIOS
+    settings:
+      base:
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_NAME: EngramSync
+        PRODUCT_MODULE_NAME: EngramSync
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.ios.sync
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  EngramEditorIOS:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/EngramEditor
+    dependencies:
+      - target: EngramCoreIOS
+    settings:
+      base:
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_NAME: EngramEditor
+        PRODUCT_MODULE_NAME: EngramEditor
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.ios.editor
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  EngramIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/EngramIOS
+      - path: Sources/EngramApp/State
+      - path: Sources/EngramApp/Theme
+      - path: Sources/EngramApp/Integrations
+      - path: Sources/EngramApp/Views/PropertiesBarView.swift
+      - path: Sources/EngramApp/Views/PropertyTableView.swift
+      - path: Sources/EngramApp/Views/VersionHistorySheet.swift
+      - path: Sources/EngramApp/Views/ConflictCompareSheet.swift
+      - path: Resources/Assets.xcassets
+      - path: Resources/Fonts
+        buildPhase: resources
+        type: folder
+      - path: Resources/Themes
+        buildPhase: resources
+        type: folder
+    dependencies:
+      - target: EngramCoreIOS
+      - target: EngramSyncIOS
+      - target: EngramEditorIOS
+      - sdk: AppIntents.framework
+      - sdk: CoreSpotlight.framework
+      - sdk: WebKit.framework
+      - sdk: CloudKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: Speech.framework
+      - sdk: PDFKit.framework
+      - sdk: AVKit.framework
+      - sdk: LinkPresentation.framework
+      - sdk: PhotosUI.framework
+    settings:
+      base:
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: Resources/Info-iOS.plist
+        PRODUCT_NAME: Engram
+        PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        ENGRAM_CLOUDKIT_ENTITLED: "NO"
+      configs:
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Resources/EngramIOS.entitlements
+          ENGRAM_CLOUDKIT_ENTITLED: "YES"
+        CloudKit:
+          CODE_SIGN_ENTITLEMENTS: Resources/EngramIOS.entitlements
+          ENGRAM_CLOUDKIT_ENTITLED: "YES"
+
+schemes:
+  Engram:
+    build:
+      targets:
+        Engram: all
+        engram-cli: all
+    run:
+      config: Debug
+  EngramCloudKit:
+    build:
+      targets:
+        Engram: all
+    run:
+      config: CloudKit
+  EngramIOS:
+    build:
+      targets:
+        EngramIOS: all
+    run:
+      config: Debug
+  EngramIOSCloudKit:
+    build:
+      targets:
+        EngramIOS: all
+    run:
+      config: CloudKit

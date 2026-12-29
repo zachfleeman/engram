@@ -1,0 +1,6 @@
+// Shared developer signing configuration.
+// Contributors can override or clear DEVELOPMENT_TEAM locally without touching project.yml.
+DEVELOPMENT_TEAM = 52D8QSC59S
+ENGRAM_BUNDLE_ID_PREFIX = com.zfleeman
+ENGRAM_ICLOUD_CONTAINER = iCloud.com.zfleeman.engram
+ENGRAM_APP_GROUP = 52D8QSC59S.com.zfleeman.engram

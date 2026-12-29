@@ -1,0 +1,26 @@
+# Legacy Rust codebase (preserved untouched)
+old-engram/
+
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+DerivedData/
+build/
+Engram.xcodeproj/
+*.xcworkspace/
+*.xcuserstate
+*.moved-aside
+*.xcresult
+xcuserdata/
+
+# Secrets & local databases
+*.mobileprovision
+*.p12
+*.db
+*.db-shm
+*.db-wal
+
+# macOS
+.DS_Store
+*.swp
+*~
