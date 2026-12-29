@@ -37,6 +37,8 @@
 	<true/>
 	<key>EngramCloudKitEntitled</key>
 	<string>$(ENGRAM_CLOUDKIT_ENTITLED)</string>
+	<key>EngramCloudKitEnvironment</key>
+	<string>$(ENGRAM_CLOUDKIT_ENVIRONMENT)</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSFaceIDUsageDescription</key>

@@ -234,13 +234,16 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
         ENGRAM_CLOUDKIT_ENTITLED: "NO"
+        ENGRAM_CLOUDKIT_ENVIRONMENT: "Development"
       configs:
         Release:
           CODE_SIGN_ENTITLEMENTS: Resources/EngramIOS.entitlements
           ENGRAM_CLOUDKIT_ENTITLED: "YES"
+          ENGRAM_CLOUDKIT_ENVIRONMENT: "Production"
         CloudKit:
           CODE_SIGN_ENTITLEMENTS: Resources/EngramIOS.entitlements
           ENGRAM_CLOUDKIT_ENTITLED: "YES"
+          ENGRAM_CLOUDKIT_ENVIRONMENT: "Production"
 
 schemes:
   Engram:

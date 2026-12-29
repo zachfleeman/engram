@@ -91,6 +91,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     public let containerIdentifier: String
     private let engine: EngramEngine
     private let stateURL: URL
+    private let envMarkerURL: URL
     internal let tempAssetsDir: URL
     private var ckSyncEngine: CKSyncEngine?
     private let lock = NSLock()
@@ -109,6 +110,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
         self.engine = engine
         self.containerIdentifier = containerIdentifier
         self.stateURL = engine.dataDirectory.appendingPathComponent("cloudkit_state.bin")
+        self.envMarkerURL = engine.dataDirectory.appendingPathComponent("cloudkit_env.txt")
         let dirHash = String(BlobStore.sha256Hex(Data(engine.dataDirectory.standardizedFileURL.path.utf8)).prefix(12))
         self.tempAssetsDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("engram-ck-assets-\(dirHash)", isDirectory: true)
@@ -224,6 +226,35 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     }
     #endif
 
+    public static func activeCloudKitEnvironment() -> String {
+        #if os(macOS)
+        if let task = SecTaskCreateFromSelf(nil),
+           let env = SecTaskCopyValueForEntitlement(
+               task,
+               "com.apple.developer.icloud-container-environment" as CFString,
+               nil
+           ) as? String,
+           !env.isEmpty {
+            return env
+        }
+        return "Development"
+        #else
+        if let env = Bundle.main.object(forInfoDictionaryKey: "EngramCloudKitEnvironment") as? String,
+           !env.isEmpty, !env.hasPrefix("$(") {
+            return env
+        }
+        if let provisionURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+           let raw = try? Data(contentsOf: provisionURL),
+           let plist = extractPlistFromProvisioningProfile(raw),
+           let entitlements = plist["Entitlements"] as? [String: Any],
+           let env = entitlements["com.apple.developer.icloud-container-environment"] as? String,
+           !env.isEmpty {
+            return env
+        }
+        return "Production"
+        #endif
+    }
+
     public func startIfEntitled() async {
         guard Self.hasCloudKitEntitlement(for: containerIdentifier) else {
             onStatusChange?(.entitlementNotProvisioned)
@@ -241,6 +272,18 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             guard accountStatus == .available else {
                 onStatusChange?(.accountUnavailable("Sign in to iCloud in System Settings to enable CloudKit sync."))
                 return
+            }
+
+            // Automatically reset stale CloudKit tokens and archived CKRecord system fields whenever
+            // the app switches between Development and Production CloudKit environments.
+            let currentEnv = Self.activeCloudKitEnvironment()
+            let recordedEnv = (try? String(contentsOf: envMarkerURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if recordedEnv != currentEnv {
+                if FileManager.default.fileExists(atPath: stateURL.path) || recordedEnv != nil {
+                    await resetForAccountSwitch(syncEngine: nil)
+                }
+                try? Data(currentEnv.utf8).write(to: envMarkerURL, options: [.atomic])
             }
 
             let savedState: CKSyncEngine.State.Serialization? = {
@@ -965,6 +1008,51 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
                             systemFields: sysFields, baseBody: nil
                         )
 
+                    default:
+                        break
+                    }
+                } else if failed.error.code == .unknownItem || failed.error.code == .zoneNotFound {
+                    let recordName = failed.record.recordID.recordName
+                    if failed.error.code == .zoneNotFound {
+                        syncEngine.state.add(pendingDatabaseChanges: [
+                            .saveZone(CKRecordZone(zoneID: Self.zoneID))
+                        ])
+                    }
+                    switch failed.record.recordType {
+                    case RecordType.note:
+                        try? await engine.writer.saveSyncSystemFields(
+                            remote: Self.remoteName, entityKind: "note", entityID: recordName,
+                            systemFields: nil, baseBody: nil
+                        )
+                        enqueueNoteSave(noteID: recordName)
+                    case RecordType.vaultKey:
+                        let keyID = recordName.hasPrefix(Self.vaultKeyPrefix)
+                            ? String(recordName.dropFirst(Self.vaultKeyPrefix.count))
+                            : recordName
+                        try? await engine.writer.saveSyncSystemFields(
+                            remote: Self.remoteName, entityKind: "vault_key", entityID: keyID,
+                            systemFields: nil, baseBody: nil
+                        )
+                        enqueueVaultKeySave(keyID: keyID)
+                    case RecordType.tag:
+                        let tagPath = recordName.hasPrefix(Self.tagPrefix)
+                            ? String(recordName.dropFirst(Self.tagPrefix.count))
+                            : recordName
+                        try? await engine.writer.saveSyncSystemFields(
+                            remote: Self.remoteName, entityKind: "tag", entityID: tagPath,
+                            systemFields: nil, baseBody: nil
+                        )
+                        enqueueTagSave(path: tagPath)
+                    case RecordType.attachment:
+                        let blobHash = recordName.hasPrefix(Self.blobPrefix)
+                            ? String(recordName.dropFirst(Self.blobPrefix.count)).lowercased()
+                            : recordName.lowercased()
+                        lock.withLock { _ = uploadedBlobHashes.remove(blobHash) }
+                        try? await engine.writer.saveSyncSystemFields(
+                            remote: Self.remoteName, entityKind: "blob", entityID: blobHash,
+                            systemFields: nil, baseBody: nil
+                        )
+                        enqueueBlobSave(blobHash: blobHash)
                     default:
                         break
                     }
