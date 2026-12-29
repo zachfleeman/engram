@@ -68,6 +68,7 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
     private var previousFoldSectionRanges: [NSRange] = []
     private var isProgrammaticUpdate = false
     private var accessoryToolbarView: UIView?
+    private var interactiveTapGesture: UITapGestureRecognizer?
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
 
     public var textContentStorage: NSTextContentStorage? {
@@ -101,9 +102,11 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         keyboardDismissMode = .interactive
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTapGesture(_:)))
-        tap.cancelsTouchesInView = false
+        tap.cancelsTouchesInView = true
+        tap.delaysTouchesBegan = false
         tap.delegate = self
         addGestureRecognizer(tap)
+        interactiveTapGesture = tap
 
         contentDelegate.onCommitTableMarkdown = { [weak self] newMarkdown, tableRange in
             guard let self else { return }
@@ -252,20 +255,36 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
             length: min(max(0, edit.replaceRange.length), max(0, nsLen - min(max(0, edit.replaceRange.location), nsLen)))
         )
 
-        // Register undo cleanly through UITextInput `replace(_:withText:)`
-        if let startPos = position(from: beginningOfDocument, offset: safeRange.location),
+        // Register undo cleanly through UITextInput `replace(_:withText:)` when focused;
+        // when unfocused (e.g. tapping a checkbox without opening the keyboard), mutate
+        // `textContentStorage` directly so toggling never summons the software keyboard.
+        if isFirstResponder,
+           let startPos = position(from: beginningOfDocument, offset: safeRange.location),
            let endPos = position(from: startPos, offset: safeRange.length),
            let uiRange = textRange(from: startPos, to: endPos) {
             replace(uiRange, withText: edit.replacement)
-        } else if let storage = textContentStorage?.textStorage {
-            storage.replaceCharacters(in: safeRange, with: edit.replacement)
+        } else if let tcs = textContentStorage, let storage = tcs.textStorage {
+            let previousText = (storage.string as NSString).substring(with: safeRange)
+            let reverseRange = NSRange(location: safeRange.location, length: (edit.replacement as NSString).length)
+            tcs.performEditingTransaction {
+                storage.replaceCharacters(in: safeRange, with: edit.replacement)
+            }
+            undoManager?.registerUndo(withTarget: self) { target in
+                target.applyTextEdit(TextEdit(
+                    replaceRange: reverseRange,
+                    replacement: previousText,
+                    newSelection: safeRange
+                ))
+            }
             textViewDidChange(self)
         }
 
-        let updatedLen = ((text ?? "") as NSString).length
-        let clampedLoc = min(max(0, edit.newSelection.location), updatedLen)
-        let clampedLen = min(max(0, edit.newSelection.length), updatedLen - clampedLoc)
-        selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+        if isFirstResponder {
+            let updatedLen = ((text ?? "") as NSString).length
+            let clampedLoc = min(max(0, edit.newSelection.location), updatedLen)
+            let clampedLen = min(max(0, edit.newSelection.length), updatedLen - clampedLoc)
+            selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+        }
     }
 
     public func setSearchHighlights(terms: [String]) {
@@ -607,26 +626,23 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
 
     // MARK: - Touch Hit-Testing (Checkboxes, Folds, Code Copy, Links)
 
-    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        true
+    private enum PendingInteractiveTap {
+        case toggleTask(lineStart: Int)
+        case toggleFold(key: String, nextFolded: Bool)
+        case copyCode(contentRange: NSRange)
+        case cycleCallout(current: CalloutKind, headerRange: NSRange)
+        case navigateSpan(offset: Int)
     }
 
-    @objc private func handleTapGesture(_ gesture: UITapGestureRecognizer) {
-        let pt = gesture.location(in: self)
+    private func hitTestInteractiveTap(at pt: CGPoint) -> PendingInteractiveTap? {
         let textPoint = CGPoint(x: pt.x - textContainerInset.left, y: pt.y - textContainerInset.top)
 
         if let tlm = textLayoutManager {
-            enum PendingTap {
-                case toggleTask(lineStart: Int)
-                case toggleFold(key: String, nextFolded: Bool)
-                case copyCode(contentRange: NSRange)
-                case cycleCallout(current: CalloutKind, headerRange: NSRange)
-            }
-            var action: PendingTap?
+            var action: PendingInteractiveTap?
             let startLoc = tlm.textViewportLayoutController.viewportRange?.location ?? tlm.documentRange.location
             tlm.enumerateTextLayoutFragments(from: startLoc, options: [.ensuresLayout]) { frag in
                 let frame = frag.layoutFragmentFrame
-                if frame.minY > textPoint.y + 16 { return false }
+                if frame.minY > textPoint.y + 20 { return false }
                 guard let ef = frag as? EngramLayoutFragment else { return true }
                 let origin = frame.origin
 
@@ -656,60 +672,101 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
                     action = .cycleCallout(current: kind, headerRange: headerRange)
                     return false
                 }
-                return frame.maxY < textPoint.y + 16
+                return frame.maxY < textPoint.y + 20
             }
-
-            switch action {
-            case let .toggleTask(lineStart):
-                lightHaptic.impactOccurred()
-                let prev = selectedRange
-                let edit = TextOperations.toggleTask(in: text ?? "", at: lineStart, autoSortCompleted: typography.autoSortCompletedTodos)
-                let delta = (edit.replacement as NSString).length - edit.replaceRange.length
-                let nextLoc = prev.location >= NSMaxRange(edit.replaceRange) ? max(0, prev.location + delta) : prev.location
-                applyTextEdit(TextEdit(replaceRange: edit.replaceRange, replacement: edit.replacement, newSelection: NSRange(location: nextLoc, length: prev.length)))
-                return
-
-            case let .toggleFold(key, nextState):
-                lightHaptic.impactOccurred()
-                if nextState { contentDelegate.foldedKeys.insert(key) }
-                else { contentDelegate.foldedKeys.remove(key) }
-                contentDelegate.updateFoldedKeys(contentDelegate.foldedKeys, text: text ?? "")
-                refreshDisplayAttributes()
-                onToggleFold?(key, nextState)
-                return
-
-            case let .copyCode(contentRange):
-                let ns = (text ?? "") as NSString
-                if contentRange.location >= 0 && NSMaxRange(contentRange) <= ns.length {
-                    let code = ns.substring(with: contentRange).trimmingCharacters(in: .newlines)
-                    UIPasteboard.general.string = code
-                    lightHaptic.impactOccurred()
-                    onCodeBlockCopied?()
-                }
-                return
-
-            case let .cycleCallout(current, headerRange):
-                let all = CalloutKind.allCases
-                if let idx = all.firstIndex(of: current) {
-                    let next = all[(idx + 1) % all.count]
-                    if let edit = TextOperations.replaceCalloutKind(in: text ?? "", headerLineRange: headerRange, newKind: next) {
-                        lightHaptic.impactOccurred()
-                        applyTextEdit(edit)
-                    }
-                }
-                return
-
-            case nil:
-                break
-            }
+            if let action { return action }
         }
 
-        // Tap on WikiLink / Tag / URL / Embed / Footnote when not actively editing or when read-only
+        // Interactive links / #tags / [[WikiLinks]] / footnotes when not actively editing or read-only
         if isNoteReadOnly || !isFirstResponder {
             if let pos = closestPosition(to: pt) {
                 let offset = offset(from: beginningOfDocument, to: pos)
-                handleSpanTap(at: offset)
+                if hasNavigableSpan(at: offset) {
+                    return .navigateSpan(offset: offset)
+                }
             }
+        }
+        return nil
+    }
+
+    private func hasNavigableSpan(at utf16Idx: Int) -> Bool {
+        let queryRange = NSRange(location: max(0, utf16Idx), length: 1)
+        for span in contentDelegate.intersectingSpans(for: queryRange) {
+            guard utf16Idx >= span.range.location && utf16Idx <= NSMaxRange(span.range) else { continue }
+            switch span.kind {
+            case .tag, .wikiLink, .embed, .link, .bareURL, .footnoteReference:
+                return true
+            default:
+                break
+            }
+        }
+        return false
+    }
+
+    public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === interactiveTapGesture {
+            return hitTestInteractiveTap(at: gestureRecognizer.location(in: self)) != nil
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === interactiveTapGesture || otherGestureRecognizer === interactiveTapGesture {
+            return false
+        }
+        return false
+    }
+
+    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === interactiveTapGesture {
+            return otherGestureRecognizer is UITapGestureRecognizer
+        }
+        return false
+    }
+
+    @objc private func handleTapGesture(_ gesture: UITapGestureRecognizer) {
+        guard let action = hitTestInteractiveTap(at: gesture.location(in: self)) else { return }
+
+        switch action {
+        case let .toggleTask(lineStart):
+            guard !isNoteReadOnly else { return }
+            lightHaptic.impactOccurred()
+            let prev = selectedRange
+            let edit = TextOperations.toggleTask(in: text ?? "", at: lineStart, autoSortCompleted: typography.autoSortCompletedTodos)
+            let delta = (edit.replacement as NSString).length - edit.replaceRange.length
+            let nextLoc = prev.location >= NSMaxRange(edit.replaceRange) ? max(0, prev.location + delta) : prev.location
+            applyTextEdit(TextEdit(replaceRange: edit.replaceRange, replacement: edit.replacement, newSelection: NSRange(location: nextLoc, length: prev.length)))
+
+        case let .toggleFold(key, nextState):
+            lightHaptic.impactOccurred()
+            if nextState { contentDelegate.foldedKeys.insert(key) }
+            else { contentDelegate.foldedKeys.remove(key) }
+            contentDelegate.updateFoldedKeys(contentDelegate.foldedKeys, text: text ?? "")
+            refreshDisplayAttributes()
+            onToggleFold?(key, nextState)
+
+        case let .copyCode(contentRange):
+            let ns = (text ?? "") as NSString
+            if contentRange.location >= 0 && NSMaxRange(contentRange) <= ns.length {
+                let code = ns.substring(with: contentRange).trimmingCharacters(in: .newlines)
+                UIPasteboard.general.string = code
+                lightHaptic.impactOccurred()
+                onCodeBlockCopied?()
+            }
+
+        case let .cycleCallout(current, headerRange):
+            guard !isNoteReadOnly else { return }
+            let all = CalloutKind.allCases
+            if let idx = all.firstIndex(of: current) {
+                let next = all[(idx + 1) % all.count]
+                if let edit = TextOperations.replaceCalloutKind(in: text ?? "", headerLineRange: headerRange, newKind: next) {
+                    lightHaptic.impactOccurred()
+                    applyTextEdit(edit)
+                }
+            }
+
+        case let .navigateSpan(offset):
+            handleSpanTap(at: offset)
         }
     }
 
