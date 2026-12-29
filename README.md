@@ -2,6 +2,18 @@
 
 An independent, clean-room, open-source Markdown notes app for **macOS, iPhone, and iPad**, written **100% in Swift** (SwiftUI + AppKit/UIKit + pure TextKit 2).
 
+## Install (macOS)
+
+Engram is distributed as a signed, notarized universal app (`arm64` + `x86_64`) with `engram-cli` through Homebrew:
+
+```sh
+brew tap zachfleeman/engram https://github.com/zachfleeman/engram
+brew trust zachfleeman/engram
+brew install --cask engram
+```
+
+To upgrade later: `brew update && brew upgrade engram`.
+
 ## Highlights
 
 - **Universal Apple Native (macOS 15+, iOS/iPadOS 18+)**:
@@ -33,6 +45,9 @@ An independent, clean-room, open-source Markdown notes app for **macOS, iPhone, 
 # Build macOS Engram.app + bundled engram-cli
 ./Scripts/build-app.sh
 
+# Build signed, notarized universal release zip + Casks/engram.rb
+./Scripts/release.sh 0.1.0
+
 # Build universal iPhone & iPad Engram.app (iOS Simulator)
 ./Scripts/build-ios.sh
 
@@ -52,7 +67,7 @@ Both schemes configure CloudKit (`iCloud.com.zfleeman.engram`), silent push noti
 {
   "mcpServers": {
     "engram": {
-      "command": "/path/to/Engram.app/Contents/MacOS/engram-cli",
+      "command": "engram-cli",
       "args": ["mcp-server"]
     }
   }

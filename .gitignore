@@ -6,7 +6,9 @@ old-engram/
 .swiftpm/
 DerivedData/
 build/
+dist/
 Engram.xcodeproj/
+*.xcarchive
 *.xcworkspace/
 *.xcuserstate
 *.moved-aside

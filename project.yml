@@ -32,6 +32,7 @@ targets:
       base:
         MACOSX_DEPLOYMENT_TARGET: "15.0"
         ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
         PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.core
         OTHER_LDFLAGS: "-lsqlite3"
         DEFINES_MODULE: YES
@@ -48,6 +49,7 @@ targets:
       base:
         MACOSX_DEPLOYMENT_TARGET: "15.0"
         ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
         PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.sync
         DEFINES_MODULE: YES
         GENERATE_INFOPLIST_FILE: YES
@@ -63,6 +65,7 @@ targets:
       base:
         MACOSX_DEPLOYMENT_TARGET: "15.0"
         ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
         PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.editor
         DEFINES_MODULE: YES
         GENERATE_INFOPLIST_FILE: YES
@@ -128,6 +131,7 @@ targets:
       base:
         MACOSX_DEPLOYMENT_TARGET: "15.0"
         ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
         PRODUCT_NAME: engram-cli
         OTHER_LDFLAGS: "-lsqlite3"
 
@@ -142,6 +146,7 @@ targets:
       base:
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
         TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
         PRODUCT_NAME: EngramCore
         PRODUCT_MODULE_NAME: EngramCore
         PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.ios.core
@@ -160,6 +165,7 @@ targets:
       base:
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
         TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
         PRODUCT_NAME: EngramSync
         PRODUCT_MODULE_NAME: EngramSync
         PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.ios.sync
@@ -177,6 +183,7 @@ targets:
       base:
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
         TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
         PRODUCT_NAME: EngramEditor
         PRODUCT_MODULE_NAME: EngramEditor
         PRODUCT_BUNDLE_IDENTIFIER: com.zfleeman.engram.ios.editor
@@ -240,7 +247,6 @@ schemes:
     build:
       targets:
         Engram: all
-        engram-cli: all
     run:
       config: Debug
   EngramCloudKit:
