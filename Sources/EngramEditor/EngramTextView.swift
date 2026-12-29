@@ -46,7 +46,7 @@ public struct AutocompleteTrigger: Sendable, Equatable {
 }
 
 #if os(macOS)
-/// Pure TextKit 2 `NSTextView` subclass providing Bear-grade Markdown fluidity,
+/// Pure TextKit 2 `NSTextView` subclass providing fluid live Markdown editing,
 /// clean canonical Markdown clipboard export, smart keyboard shortcuts, task clicking,
 /// gutter fold clicking, typewriter scrolling, and spell-check suppression in code/URLs.
 public final class EngramTextView: NSTextView {
@@ -938,7 +938,7 @@ public final class EngramTextView: NSTextView {
             }
         }
 
-        // 2. Bear-native shortcuts (layout-independent charactersIgnoringModifiers for punctuation)
+        // 2. Editor formatting & navigation shortcuts (layout-independent charactersIgnoringModifiers for punctuation)
         // Cmd+. -> Toggle Todo
         if mods == .command && chars == "." {
             toggleTaskOnCurrentLine()
@@ -971,7 +971,7 @@ public final class EngramTextView: NSTextView {
             return
         }
 
-        // Option+Cmd+Right / Left -> Shift Indent (Bear shortcut)
+        // Option+Cmd+Right / Left -> Shift Indent
         if mods == [.option, .command] && event.keyCode == 124 {
             applyTextEdit(TextOperations.indentLines(in: string, selection: selectedRange(), outdent: false))
             return

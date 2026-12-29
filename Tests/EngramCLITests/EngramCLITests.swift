@@ -44,7 +44,7 @@ struct EngramCLITests {
         #expect(writeResp?.contains("\"isError\":true") == true)
     }
 
-    @Test func urlSchemeParsesBearCompatibleActionsAndFlagsMutations() {
+    @Test func urlSchemeParsesEngramActionsAndFlagsMutations() {
         let open = EngramURLAction.parse(URL(string: "engram://open-note?title=Spec&header=Intro")!)
         #expect(open == .openNote(id: nil, title: "Spec", heading: "Intro"))
         #expect(open?.isMutating == false)

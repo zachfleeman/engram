@@ -44,7 +44,7 @@ public enum SpotlightIndexer {
 
 // MARK: - Zero-Network WebKit PDF Exporter
 
-/// Zero-network WebKit HTML -> PDF exporter for styled Bear-class PDF documents & Print.
+/// Zero-network WebKit HTML -> PDF exporter for styled PDF documents & Print.
 @MainActor
 public final class WebKitPDFExporter: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
@@ -737,7 +737,7 @@ public struct GetCurrentNoteIntent: AppIntent {
 /// 6. Search Engram Notes
 public struct SearchEngramNotesIntent: AppIntent {
     public static let title: LocalizedStringResource = "Search Engram Notes"
-    public static let description = IntentDescription("Searches unlocked Engram notes using Bear/Engram search syntax.")
+    public static let description = IntentDescription("Searches unlocked Engram notes using Engram search syntax.")
 
     @Parameter(title: "Query")
     public var query: String

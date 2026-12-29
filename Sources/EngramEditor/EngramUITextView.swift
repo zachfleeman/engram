@@ -3,9 +3,9 @@ import UIKit
 import SwiftUI
 import EngramCore
 
-/// Pure TextKit 2 `UITextView` subclass providing Bear-grade Markdown fluidity on iPhone & iPad:
+/// Pure TextKit 2 `UITextView` subclass providing fluid live Markdown editing on iPhone & iPad:
 /// identical Hide/Dim/Show rendering via `EngramTextContentStorageDelegate` & `EngramLayoutFragment`,
-/// tappable checkboxes/folds/headings/links, Bear-style keyboard accessory formatting bar,
+/// tappable checkboxes/folds/headings/links, custom keyboard accessory formatting bar,
 /// and full iPad hardware keyboard shortcuts.
 public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRecognizerDelegate {
     public let contentDelegate = EngramTextContentStorageDelegate()
@@ -800,7 +800,7 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         return false
     }
 
-    // MARK: - Bear-Style iOS Keyboard Accessory Bar
+    // MARK: - iOS Keyboard Accessory Bar
 
     private func buildKeyboardAccessoryBar() -> UIView {
         let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 46), inputViewStyle: .keyboard)
@@ -836,7 +836,7 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
             return btn
         }
 
-        // Undo / Redo first (Bear mobile ergonomics)
+        // Undo / Redo first for quick mobile editing ergonomics
         stack.addArrangedSubview(makeButton(symbol: "arrow.uturn.backward", accessibility: "Undo") { [weak self] in
             self?.undoManager?.undo()
         })

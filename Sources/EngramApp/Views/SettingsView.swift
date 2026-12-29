@@ -903,7 +903,7 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Miniature Bear-Style Theme Card
+// MARK: - Miniature Theme Card
 
 private struct ThemeMiniCard: View {
     let theme: EngramTheme

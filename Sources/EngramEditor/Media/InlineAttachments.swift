@@ -917,7 +917,7 @@ private struct InlineLinkPreviewCardView: View {
     }
 }
 
-/// Interactive Bear-style Grid Table view: styled cells, bold shaded header, column alignment,
+/// Interactive native Grid Table view: styled cells, bold shaded header, column alignment,
 /// keyboard in-cell navigation (`Tab` / `Shift+Tab` / `Return`), add/delete rows & columns,
 /// and copy as CSV / HTML / Markdown, committing edits cleanly as one `TextEdit`.
 @MainActor

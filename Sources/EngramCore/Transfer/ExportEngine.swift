@@ -319,7 +319,7 @@ public enum ExportEngine {
         try Data(md.utf8).write(to: bundleURL.appendingPathComponent("text.markdown"), options: [.atomic])
     }
 
-    /// Exports a tag hierarchy as nested folders matching Bear's "Export Tag" behavior.
+    /// Exports a tag hierarchy as nested folders.
     public static func exportTagHierarchy(
         engine: EngramEngine,
         tagPrefix: String?,

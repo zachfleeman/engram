@@ -99,16 +99,16 @@ struct TextOperationsTests {
         #expect(model.toHTML().contains("<th>A</th>"))
         #expect(model.toHTML().contains("<td>2</td>"))
 
-        // Bear keyboard table mutations: addRowBelow, addColumnAfter, deleteRow, deleteColumn
+        // Keyboard table mutations: addRowBelow, addColumnAfter, deleteRow, deleteColumn
         let addedCol = TableOperations.mutateTable(doc: doc, at: lastCellLoc, mutation: .addColumnAfter)!
         let colDoc = parser.parse(addedCol.applying(to: md).text)
         #expect(colDoc.tables[0].columnCount == 3)
     }
 
-    @Test func bearLinkWikiFootnoteAndCalloutSwitchOperations() {
+    @Test func linkWikiFootnoteAndCalloutSwitchOperations() {
         // Link wrap
-        let linkEdit = TextOperations.insertMarkdownLink(in: "Visit Bear today", selection: NSRange(location: 6, length: 4))
-        #expect(linkEdit.applying(to: "Visit Bear today").text == "Visit [Bear](https://) today")
+        let linkEdit = TextOperations.insertMarkdownLink(in: "Visit Engram today", selection: NSRange(location: 6, length: 6))
+        #expect(linkEdit.applying(to: "Visit Engram today").text == "Visit [Engram](https://) today")
 
         // Wiki link wrap
         let wikiEdit = TextOperations.insertWikiLink(in: "See Roadmap", selection: NSRange(location: 4, length: 7))

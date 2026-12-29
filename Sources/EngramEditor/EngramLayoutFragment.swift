@@ -56,7 +56,7 @@ public struct ParagraphDecoration: Sendable, Equatable {
     }
 }
 
-/// Cross-platform TextKit 2 `NSTextLayoutFragment` drawing Bear-class vector ornaments
+/// Cross-platform TextKit 2 `NSTextLayoutFragment` drawing native vector ornaments
 /// identically on macOS, iPadOS, and iOS without polluting `NSTextStorage`.
 public final class EngramLayoutFragment: NSTextLayoutFragment {
     public var decoration: ParagraphDecoration

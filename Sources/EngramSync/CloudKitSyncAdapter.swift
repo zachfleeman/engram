@@ -323,7 +323,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     // MARK: - Enqueue APIs
 
     /// Nudges `CKSyncEngine` to push queued local edits within ~400ms instead of waiting for
-    /// background coalescing, giving Bear-like near-instant cross-device sync.
+    /// background coalescing, giving near-instant cross-device sync.
     private func scheduleFastSend() {
         lock.withLock {
             fastSendTask?.cancel()

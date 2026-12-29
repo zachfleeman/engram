@@ -13,7 +13,7 @@ public struct EngramURLRequest: Sendable, Equatable {
     }
 }
 
-/// Clean-room `engram://` x-callback-url parser covering all Bear-compatible automation actions.
+/// Clean-room `engram://` x-callback-url parser covering all Engram automation actions.
 public enum EngramURLAction: Sendable, Equatable {
     case openNote(id: String?, title: String?, heading: String?)
     case create(title: String?, text: String?, tags: [String], pin: Bool)

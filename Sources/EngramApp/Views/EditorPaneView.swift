@@ -868,7 +868,7 @@ private struct FormatPopoverView: View {
     }
 }
 
-// MARK: - Bear-Style Info Popover
+// MARK: - Info Popover
 
 private struct InfoPanelView: View {
     @Bindable var store: LibraryStore

@@ -5,7 +5,7 @@ An independent, clean-room, open-source Markdown notes app for **macOS, iPhone, 
 ## Highlights
 
 - **Universal Apple Native (macOS 15+, iOS/iPadOS 18+)**:
-  - **macOS**: 3-pane unified-chrome layout (`⌃1`/`⌃2`/`⌃3`), floating `BIU` formatting bar, detached floating note windows, split editor, Quick Capture, Vim mode, and native Bear-style Settings.
+  - **macOS**: 3-pane unified-chrome layout (`⌃1`/`⌃2`/`⌃3`), floating `BIU` formatting bar, detached floating note windows, split editor, Quick Capture, Vim mode, and native macOS Settings.
   - **iPhone & iPad**: Fluid horizontal slide-over dark sidebar + push editor on iPhone, adaptive 3-column layout on iPad, thumb-reachable floating compose button (long-press for New Note, Daily Note, or Canvas), custom themed keyboard formatting bar with Undo/Redo, and right-edge swipe for Note Info / TOC / Backlinks.
 - **Pure TextKit 2 Live Markdown Editor**: Canonical Markdown storage with **Hide / Dim / Show Markdown**, reveal-on-touch syntax, clickable checkboxes, multi-level bullets, 5 Callout cards (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`), syntax-highlighted code blocks, LaTeX math blocks, Mermaid diagrams, interactive grid tables, horizontal rules, tag pills, section & list folding, Typewriter Mode, Read-Only Mode, and clean raw-Markdown clipboard export.
 - **Organization & Knowledge Graph**:
@@ -18,7 +18,7 @@ An independent, clean-room, open-source Markdown notes app for **macOS, iPhone, 
   - **Native CloudKit (`CKSyncEngine` + APNs silent push)**: Private database, custom `EngramZone`, ADP-compatible `encryptedValues`, `CKAsset` overflow for large notes & attachments, multi-record sync (`ENNote`, `ENVaultKey`, `ENTag`, `ENAttachment`), and near-instant cross-device updates.
   - **Two-Way Linked Folder (Obsidian-compatible)**: Live file watcher + deterministic 3-way merge + frontmatter preservation + conflict copy comparison.
   - **Folder Sync**: Snapshot exchange through iCloud Drive, Dropbox, or any local folder.
-- **Import, Export, Version History & Backup**: Export Markdown, TXT, TextBundle v2, HTML, RTF, DOCX, ePub 3, PDF (WebKit), and tag-as-folders. Import Markdown/TXT folders, Obsidian vaults, Bear `.bear2bk`, TextBundle/TextPack, HTML, Evernote `.enex`, Day One JSON, Drafts. Throttled encrypted version history and full `.engrambk` ZIP backup/restore.
+- **Import, Export, Version History & Backup**: Export Markdown, TXT, TextBundle v2, HTML, RTF, DOCX, ePub 3, PDF (WebKit), and tag-as-folders. Import Markdown/TXT folders, Obsidian vaults, TextBundle/TextPack archives, HTML, Evernote `.enex`, Day One JSON, Drafts. Throttled encrypted version history and full `.engrambk` ZIP backup/restore.
 - **CLI, MCP Server & Apple Ecosystem**: Bundled `engram-cli`, native JSON-RPC **`engram-cli mcp-server`** (read-only default, `--allow-writes`, `--only-tags`, `--exclude-tags`, locked notes strictly excluded), `engram://` x-callback-url scheme, CoreSpotlight, Handoff, macOS Services, and 21 Siri / Shortcuts App Intents.
 
 ## Build & Run

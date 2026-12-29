@@ -14,7 +14,7 @@ struct IOSRootView: View {
     // iPad 3-column state
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
-    // iPhone Bear-style fluid drawer + push stack state
+    // iPhone fluid drawer + push stack state
     @State private var isSidebarOpen: Bool = false
     @State private var dragOffset: CGFloat = 0
     @State private var isEditorPresented: Bool = false
@@ -27,7 +27,7 @@ struct IOSRootView: View {
 
         ZStack {
             if sizeClass == .compact {
-                iPhoneBearDeck(theme: theme)
+                iPhoneFluidDeck(theme: theme)
             } else {
                 iPadThreeColumnSplit(theme: theme)
             }
@@ -137,11 +137,11 @@ struct IOSRootView: View {
         }
     }
 
-    // MARK: - iPhone Authentic Bear Fluid Slide-Deck + Push Stack
+    // MARK: - iPhone Fluid Slide-Deck + Push Stack
 
     private static let drawerSpring = Animation.spring(response: 0.28, dampingFraction: 1.0)
 
-    private func iPhoneBearDeck(theme: EngramTheme) -> some View {
+    private func iPhoneFluidDeck(theme: EngramTheme) -> some View {
         GeometryReader { geo in
             let drawerWidth = min(292, geo.size.width * 0.78)
             let baseOffset = isSidebarOpen ? drawerWidth : 0
@@ -149,7 +149,7 @@ struct IOSRootView: View {
             let openProgress = drawerWidth > 0 ? currentOffset / drawerWidth : 0
 
             ZStack(alignment: .leading) {
-                // Layer 1: Dark Bear Sidebar behind the Notes List
+                // Layer 1: Dark Sidebar behind the Notes List
                 IOSSidebarView(
                     store: store,
                     theme: theme,
@@ -265,7 +265,7 @@ struct IOSRootView: View {
         }
     }
 
-    // MARK: - iPad 3-Column Adaptive Bear Layout
+    // MARK: - iPad 3-Column Adaptive Layout
 
     private func iPadThreeColumnSplit(theme: EngramTheme) -> some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Complete Bear-compatible Search Query AST & SQLite/FTS5 Compiler.
+/// Complete Engram Search Query AST & SQLite/FTS5 Compiler.
 public struct SearchQuery: Sendable, Equatable {
     public indirect enum Expr: Sendable, Equatable {
         case and([Expr])
@@ -413,7 +413,7 @@ public struct SearchQuery: Sendable, Equatable {
         if val.hasPrefix("//") { return nil }
 
         let reservedSchemes: Set<String> = [
-            "http", "https", "mailto", "ftp", "file", "engram", "bear", "obsidian", "tel", "sms", "data", "about"
+            "http", "https", "mailto", "ftp", "file", "engram", "obsidian", "tel", "sms", "data", "about"
         ]
         if reservedSchemes.contains(key) { return nil }
 

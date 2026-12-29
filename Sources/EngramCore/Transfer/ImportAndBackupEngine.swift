@@ -127,8 +127,8 @@ public enum ImportAndBackupEngine {
                 let sub = try await importDraftsJSON(at: fileURL, into: engine)
                 report.notesImported += sub.notesImported
 
-            case "bear", "bear2bk":
-                let sub = try await importBearArchive(at: fileURL, into: engine)
+            case "textpack":
+                let sub = try await importTextBundleArchive(at: fileURL, into: engine)
                 report.notesImported += sub.notesImported
                 report.attachmentsImported += sub.attachmentsImported
 
@@ -211,16 +211,16 @@ public enum ImportAndBackupEngine {
         return report
     }
 
-    // MARK: - Bear (.bear / .bear2bk) Clean-Room Archive Import
+    // MARK: - Multi-Note TextBundle Archive Import (.textpack / .zip)
 
-    /// Clean-room importer for Bear `.bear` and `.bear2bk` ZIP archives.
-    /// Extracts TextBundle-style `text.txt`/`text.markdown` + `assets/` entries and preserves dates, tags, flags, and attachments.
-    public static func importBearArchive(at url: URL, into engine: EngramEngine) async throws -> ImportReport {
+    /// Imports single- or multi-note TextBundle v2 ZIP archives.
+    /// Extracts `text.txt`/`text.markdown` + `assets/` entries and preserves dates, tags, flags, and attachments.
+    public static func importTextBundleArchive(at url: URL, into engine: EngramEngine) async throws -> ImportReport {
         let data = try Data(contentsOf: url)
         let entries = try ZipArchive.read(data: data)
         var report = ImportReport()
 
-        // Group entries by `.textbundle/` directory prefix; flat `.bear` archives fall into `""`
+        // Group entries by `.textbundle/` directory prefix; flat archives fall into `""`
         var bundles: [String: [ZipArchive.Entry]] = [:]
         var bundleOrder: [String] = []
 
@@ -242,9 +242,9 @@ public enum ImportAndBackupEngine {
         let isoStandard = ISO8601DateFormatter()
         isoStandard.formatOptions = [.withInternetDateTime]
 
-        func parseBearTimestamp(_ raw: Any?) -> Int64? {
+        func parseArchiveTimestamp(_ raw: Any?) -> Int64? {
             if let num = raw as? Double {
-                // Bear stores either Unix epoch or Apple CoreData reference date; handle standard Unix ms/s safely
+                // Handle standard Unix seconds or milliseconds cleanly
                 let sec = num > 10_000_000_000 ? num / 1000.0 : num
                 return Int64(sec * 1000)
             }
@@ -281,7 +281,7 @@ public enum ImportAndBackupEngine {
             }
 
             guard var finalBody = body else { continue }
-            // Normalize Bear/TextBundle asset paths
+            // Normalize TextBundle asset paths
             finalBody = finalBody.replacingOccurrences(of: "(assets/", with: "(")
             finalBody = replaceCI(finalBody, #"\[image:(?:assets/)?([^\]]+)\]"#, "![]($1)")
             finalBody = replaceCI(finalBody, #"\[file:(?:assets/)?([^\]]+)\]"#, "[$1]($1)")
@@ -295,16 +295,19 @@ public enum ImportAndBackupEngine {
 
             if let infoData,
                let json = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any] {
-                let bearMeta = (json["net.shinyfrog.bear"] as? [String: Any]) ?? json
-                createdMs = parseBearTimestamp(bearMeta["creationDate"] ?? json["creationDate"])
-                modifiedMs = parseBearTimestamp(bearMeta["modificationDate"] ?? json["modificationDate"])
-                if let p = bearMeta["pinned"] as? Bool { pinned = p }
-                else if let p = bearMeta["pinned"] as? Int { pinned = p != 0 }
-                if let a = bearMeta["archived"] as? Bool { archived = a }
-                else if let a = bearMeta["archived"] as? Int { archived = a != 0 }
-                if let t = bearMeta["trashed"] as? Bool { trashed = t }
-                else if let t = bearMeta["trashed"] as? Int { trashed = t != 0 }
-                if let tags = (bearMeta["tags"] as? [String]) ?? (json["tags"] as? [String]) {
+                // Support both top-level metadata and nested application extension dicts inside TextBundle `info.json`
+                let nestedMeta = json.values.compactMap { $0 as? [String: Any] }
+                    .first { $0["creationDate"] != nil || $0["modificationDate"] != nil || $0["pinned"] != nil || $0["archived"] != nil || $0["tags"] != nil }
+                let meta = nestedMeta ?? json
+                createdMs = parseArchiveTimestamp(meta["creationDate"] ?? json["creationDate"])
+                modifiedMs = parseArchiveTimestamp(meta["modificationDate"] ?? json["modificationDate"])
+                if let p = meta["pinned"] as? Bool { pinned = p }
+                else if let p = meta["pinned"] as? Int { pinned = p != 0 }
+                if let a = meta["archived"] as? Bool { archived = a }
+                else if let a = meta["archived"] as? Int { archived = a != 0 }
+                if let t = meta["trashed"] as? Bool { trashed = t }
+                else if let t = meta["trashed"] as? Int { trashed = t != 0 }
+                if let tags = (meta["tags"] as? [String]) ?? (json["tags"] as? [String]) {
                     extraTags = tags
                 }
             }

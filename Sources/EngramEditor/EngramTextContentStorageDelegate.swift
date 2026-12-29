@@ -680,7 +680,7 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
                     .font: tagFont,
                     .foregroundColor: PlatformColor.fromHex(theme.palette.tagFg)
                 ], range: localRange)
-                // Dim '#' inside tag pill (keep visible as Bear does!)
+                // Dim '#' inside tag pill while keeping the prefix visible
                 for syn in span.syntaxRanges {
                     let sInter = NSIntersectionRange(syn, range)
                     if sInter.length > 0 {

@@ -37,8 +37,7 @@
 			<key>CFBundleTypeExtensions</key>
 			<array>
 				<string>engrambk</string>
-				<string>bear2bk</string>
-				<string>bear</string>
+				<string>textpack</string>
 				<string>enex</string>
 				<string>canvas</string>
 			</array>

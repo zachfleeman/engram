@@ -65,7 +65,7 @@ struct IOSSidebarView: View {
                 .padding(.bottom, 20)
             }
 
-            // Bear-style quiet bottom sidebar footer (explicitly styled for dark sidebar contrast)
+            // Quiet bottom sidebar footer (explicitly styled for dark sidebar contrast)
             VStack(spacing: 0) {
                 Rectangle()
                     .fill(theme.sidebarDimColor.opacity(0.18))

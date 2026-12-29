@@ -106,7 +106,7 @@ public struct MirroredLockedNote: Codable, Sendable, Equatable {
 /// - **Subfolder preservation**: nested relative paths are tracked in `vault_files.rel_path`
 ///   without flattening.
 /// - **Dialect translation (only on writes edited in Engram)**: translates `[[Note/Heading]]`
-///   -> `[[Note#Heading]]` and Bear `~underline~` -> `<u>underline</u>` outside code blocks,
+///   -> `[[Note#Heading]]` and `~underline~` -> `<u>underline</u>` outside code blocks,
 ///   inline code, and YAML frontmatter.
 /// - **Zero plaintext leakage for locked notes**: removes plaintext `.md` on lock and stores
 ///   only authenticated ciphertext under `<vaultRoot>/.engram/locked/<noteID>.json` and sealed
@@ -627,7 +627,7 @@ public actor VaultMirrorAdapter {
         "canvas", "excalidraw", "engramsketch"
     ]
 
-    /// Translates Engram/Bear Markdown conventions to Obsidian-compatible Markdown strictly outside
+    /// Translates Engram Markdown conventions to Obsidian-compatible Markdown strictly outside
     /// YAML frontmatter, fenced code blocks, inline code spans, and backslash escapes:
     /// - `[[Note/Heading]]` -> `[[Note#Heading]]` (including aliases & `![[Note/Heading]]` embeds)
     ///   ONLY when `knownNoteTitles` contains `Note` (case-insensitively) AND the full `Note/Heading`
@@ -683,7 +683,7 @@ public actor VaultMirrorAdapter {
         for span in parsed.spans {
             switch span.kind {
             case .underline:
-                // Bear single-tilde underline `~...~` always has exactly 2 single-character syntax ranges
+                // Single-tilde underline `~...~` always has exactly 2 single-character syntax ranges
                 guard span.syntaxRanges.count == 2 else { continue }
                 let openRange = span.syntaxRanges[0]
                 let closeRange = span.syntaxRanges[1]
@@ -785,7 +785,7 @@ public actor VaultMirrorAdapter {
     }
 
     /// Prepares an edited Engram note body for writing to an Obsidian Linked Folder:
-    /// 1. Translates Bear dialect constructs to Obsidian syntax outside code/YAML.
+    /// 1. Translates Engram dialect constructs to Obsidian syntax outside code/YAML.
     /// 2. Updates frontmatter `tags` ONLY when a non-`.raw` `tags` key already exists
     ///    and new tags exist that are not yet in the frontmatter tags list (leaving all other YAML
     ///    lines, comments, ordering, and quoting byte-identical).

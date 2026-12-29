@@ -417,8 +417,8 @@ struct EngramApp: App {
                         do {
                             let ext = url.pathExtension.lowercased()
                             let report: ImportReport
-                            if ext == "bear" || ext == "bear2bk" {
-                                report = try await ImportAndBackupEngine.importBearArchive(at: url, into: store.engine)
+                            if ext == "textpack" || ext == "zip" {
+                                report = try await ImportAndBackupEngine.importTextBundleArchive(at: url, into: store.engine)
                             } else {
                                 report = try await ImportAndBackupEngine.importFolder(at: url, into: store.engine)
                             }

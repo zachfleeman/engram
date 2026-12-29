@@ -189,7 +189,7 @@ struct Phase1To6CoreTests {
         status: active
         ---
         # Main Note
-        Links: [[Other Note#Timeline]], [[#Local Heading]], [[Other Note#Timeline|jump]], [[Bear Note/Section]].
+        Links: [[Other Note#Timeline]], [[#Local Heading]], [[Other Note#Timeline|jump]], [[Project Note/Section]].
         Embeds: ![[Referenced Note]], ![[Referenced Note#Summary]], ![[Referenced Note/Intro]].
         Media: ![[chart.png|420]] ![[deck.pdf]] ![[memo.m4a]] ![[demo.mp4]]
         Body tag: #WORK/SWIFT #extra
@@ -212,7 +212,7 @@ struct Phase1To6CoreTests {
         #expect(doc.wikiLinks[2].targetNote == "Other Note")
         #expect(doc.wikiLinks[2].targetHeading == "Timeline")
         #expect(doc.wikiLinks[2].alias == "jump")
-        #expect(doc.wikiLinks[3].targetNote == "Bear Note")
+        #expect(doc.wikiLinks[3].targetNote == "Project Note")
         #expect(doc.wikiLinks[3].targetHeading == "Section")
 
         // Note embeds (![[...]])
@@ -573,19 +573,19 @@ struct Phase1To6CoreTests {
         #expect(openedWriter[0].data == secretAttachmentPayload)
     }
 
-    // MARK: - 7. Bear Archive Import (.bear / .bear2bk) & Locked-Note .engrambk Backup Roundtrip
+    // MARK: - 7. Multi-Note TextBundle Archive Import & Locked-Note .engrambk Backup Roundtrip
 
-    @Test func importsBear2bkArchiveAndRoundTripsLockedNotesInEngramBackup() async throws {
-        let root = makeTempDir("bear-and-backup")
+    @Test func importsTextBundleArchiveAndRoundTripsLockedNotesInEngramBackup() async throws {
+        let root = makeTempDir("archive-and-backup")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        // Build clean-room .bear2bk archive with two TextBundle notes + assets + Bear metadata
+        // Build clean-room multi-note TextBundle archive with two notes + assets + extension metadata
         let info1 = """
         {
           "version": 2,
           "type": "net.daringfireball.markdown",
-          "net.shinyfrog.bear": {
+          "com.zfleeman.engram": {
             "creationDate": "2026-03-10T10:00:00Z",
             "modificationDate": "2026-03-12T15:30:00Z",
             "pinned": true,
@@ -598,24 +598,24 @@ struct Phase1To6CoreTests {
         let info2 = """
         {
           "version": 2,
-          "net.shinyfrog.bear": {
+          "com.zfleeman.engram": {
             "creationDate": "2026-04-01T08:00:00Z",
             "archived": true
           }
         }
         """
-        let bearZipData = ZipArchive.create(entries: [
+        let archiveZipData = ZipArchive.create(entries: [
             ZipArchive.Entry(path: "NoteOne.textbundle/text.txt", data: Data("# Kyoto Trip\nPhoto: ![](assets/shrine.png)\n#japan".utf8)),
             ZipArchive.Entry(path: "NoteOne.textbundle/info.json", data: Data(info1.utf8)),
             ZipArchive.Entry(path: "NoteOne.textbundle/assets/shrine.png", data: Data("PNG_SHRINE_BYTES".utf8)),
             ZipArchive.Entry(path: "NoteTwo.textbundle/text.markdown", data: Data("# Old Archive\nArchived content.".utf8)),
             ZipArchive.Entry(path: "NoteTwo.textbundle/info.json", data: Data(info2.utf8)),
         ])
-        let bearURL = root.appendingPathComponent("export.bear2bk")
-        try bearZipData.write(to: bearURL)
+        let archiveURL = root.appendingPathComponent("export.textpack")
+        try archiveZipData.write(to: archiveURL)
 
         let engine1 = try EngramEngine(dataDirectory: root.appendingPathComponent("lib1"))
-        let importReport = try await ImportAndBackupEngine.importBearArchive(at: bearURL, into: engine1)
+        let importReport = try await ImportAndBackupEngine.importTextBundleArchive(at: archiveURL, into: engine1)
         #expect(importReport.notesImported == 2)
         #expect(importReport.attachmentsImported == 1)
 

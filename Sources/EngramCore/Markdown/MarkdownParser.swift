@@ -1,6 +1,6 @@
 import Foundation
 
-/// High-performance, clean-room Markdown + Bear-syntax parser operating directly on UTF-16 code units
+/// High-performance, clean-room Markdown + Engram extended-syntax parser operating directly on UTF-16 code units
 /// so every emitted `NSRange` maps 1:1 to TextKit 2 / `NSTextStorage` offsets with zero UTF-8 conversion overhead.
 public struct MarkdownParser: Sendable {
     public init() {}
@@ -1341,7 +1341,7 @@ public struct MarkdownParser: Sendable {
                 }
             }
 
-            // 12. Bear Tags (#tag, #nested/tag, #multi word tag#)
+            // 12. Nested Inline Tags (#tag, #nested/tag, #multi word tag#)
             if ch == ASCII.hash && (i == start || isTagOrURLBoundaryBefore(units[i - 1])) {
                 if let tag = parseTag(units, start: i, end: end) {
                     let range = NSRange(location: i, length: tag.end - i)

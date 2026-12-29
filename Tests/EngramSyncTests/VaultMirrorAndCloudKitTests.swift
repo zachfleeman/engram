@@ -185,7 +185,7 @@ struct VaultMirrorAndCloudKitTests {
             return
         }
 
-        // A. Edit note in Engram with Bear syntax (`[[Note/Heading]]`, `~under~`, `~~strike~~`, code blocks)
+        // A. Edit note in Engram with slash-heading & underline syntax (`[[Note/Heading]]`, `~under~`, `~~strike~~`, code blocks)
         let editedInEngram = """
         \(yamlHeader)
         # Alpha

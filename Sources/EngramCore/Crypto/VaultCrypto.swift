@@ -371,7 +371,7 @@ public extension DatabaseWriter {
     }
 
     /// Seals a note's body and attachments under `dataKey`, removes plaintext from FTS5, links, and OCR,
-    /// and runs a `TRUNCATE` WAL checkpoint. Keeps `title` and `note_tags` readable (matching Bear).
+    /// and runs a `TRUNCATE` WAL checkpoint. Keeps `title` and `note_tags` readable for list navigation.
     func lockNote(
         id: String,
         keyID: String,
@@ -698,7 +698,7 @@ public extension DatabaseWriter {
             let newPayload = SealedNotePayload(body: newBody, files: existingPayload.files)
             let newCipher = try VaultCrypto.sealNotePayload(newPayload, using: key)
 
-            // Parse in memory ONLY for Bear-visible title & tags (never store plaintext body/snippet/FTS)
+            // Parse in memory ONLY for list-visible title & tags (never store plaintext body/snippet/FTS)
             let parsed = MarkdownParser().parse(newBody)
             let nextRev = row.revision + 1
 

@@ -68,7 +68,7 @@ public struct MCPServer: Sendable {
             var tools: [[String: Any]] = [
                 [
                     "name": "search_notes",
-                    "description": "Search unlocked Engram notes using full Bear/Engram search syntax (#tags, @todo, @date, phrases, OR, -exclude).",
+                    "description": "Search unlocked Engram notes using full Engram search syntax (#tags, @todo, @date, phrases, OR, -exclude).",
                     "inputSchema": [
                         "type": "object",
                         "properties": ["query": ["type": "string", "description": "Search query"]],

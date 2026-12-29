@@ -21,14 +21,14 @@ struct IOSNoteListView: View {
         ZStack(alignment: .bottomTrailing) {
             VStack(spacing: 0) {
                 if isSearchOpen || !store.searchText.isEmpty {
-                    bearSearchBar
+                    inlineSearchBar
                 }
                 contentBody
             }
             .background(theme.listBgColor.ignoresSafeArea())
 
             if store.activeSection != .trash {
-                bearFloatingComposeButton
+                floatingComposeButton
             }
         }
         .navigationTitle("")
@@ -58,9 +58,9 @@ struct IOSNoteListView: View {
         }
     }
 
-    // MARK: - Bear-Style On-Demand Search Bar
+    // MARK: - On-Demand Search Bar
 
-    private var bearSearchBar: some View {
+    private var inlineSearchBar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -140,9 +140,9 @@ struct IOSNoteListView: View {
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 
-    // MARK: - Bear Signature Floating Action Button
+    // MARK: - Floating Compose Button
 
-    private var bearFloatingComposeButton: some View {
+    private var floatingComposeButton: some View {
         Button {
             Task {
                 await store.createNewNote()
@@ -358,7 +358,7 @@ struct IOSNoteListView: View {
         }
     }
 
-    // MARK: - Bear-Style Clean Top Bar
+    // MARK: - Clean Top Bar
 
     @ToolbarContentBuilder
     private var listToolbar: some ToolbarContent {

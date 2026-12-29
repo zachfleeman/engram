@@ -35,7 +35,7 @@ struct MarkdownParserTests {
         #expect(boldCount == 1)
     }
 
-    @Test func parsesBearTagsAndIgnoresCodeNumbersAndEscapes() {
+    @Test func parsesNestedTagsAndIgnoresCodeNumbersAndEscapes() {
         let md = """
         # Note Title
         Valid: #work #work/projects/engram #multi word tag# #design/ui_ux

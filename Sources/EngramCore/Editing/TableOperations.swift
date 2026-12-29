@@ -216,7 +216,7 @@ public enum TableOperations {
         case deleteColumn
     }
 
-    /// Applies Bear's keyboard table mutations (`⌃⌘↓`, `⌃⌘→`, `⌃⌘⌫`, `⌃⇧⌘⌫`) when the caret sits inside a Markdown table.
+    /// Applies keyboard table mutations (`⌃⌘↓`, `⌃⌘→`, `⌃⌘⌫`, `⌃⇧⌘⌫`) when the caret sits inside a Markdown table.
     public static func mutateTable(doc: ParsedDocument, at location: Int, mutation: RowColumnMutation) -> TextEdit? {
         guard let hit = cellLocation(in: doc, at: location) else { return nil }
         var model = TableModel(from: hit.table)
