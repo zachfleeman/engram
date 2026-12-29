@@ -7,7 +7,7 @@ cask "engram" do
   desc "Native Swift Markdown notes app for macOS with live TextKit 2 rendering and iCloud sync"
   homepage "https://github.com/@REPO@"
 
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
 
   app "Engram.app"
   binary "#{appdir}/Engram.app/Contents/MacOS/engram-cli"
