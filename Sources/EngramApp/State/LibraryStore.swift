@@ -201,6 +201,16 @@ public final class LibraryStore {
                 await self?.lockSessionNow()
             }
         }
+        let wakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.preferences.syncMode == .icloud else { return }
+                await self.onSyncCloudKitNow?()
+            }
+        }
         let activeObs = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -211,7 +221,7 @@ public final class LibraryStore {
                 await self.onSyncCloudKitNow?()
             }
         }
-        workspaceObservers = [sleepObs, screenObs]
+        workspaceObservers = [sleepObs, screenObs, wakeObs]
         appObservers = [activeObs]
         startAutoLockMonitor()
         #else

@@ -125,11 +125,11 @@ struct EngramApp: App {
             .task(id: preferences.syncMode) {
                 guard preferences.syncMode == .icloud else { return }
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(3))
+                    try? await Task.sleep(for: .seconds(60))
                     guard !Task.isCancelled else { break }
                     let hasVisibleWindow = NSApp.windows.contains { $0.isVisible && !$0.isMiniaturized }
                     if NSApp.isActive || hasVisibleWindow {
-                        await cloudKitAdapter.fetchChangesIfStarted()
+                        await cloudKitAdapter.fetchChangesIfStarted(userInitiated: false)
                     }
                 }
             }
@@ -211,7 +211,7 @@ struct EngramApp: App {
             await cloudKitAdapter.syncNow()
         }
         EngramMacPushBridge.shared.onCloudKitPush = { [cloudKitAdapter] in
-            await cloudKitAdapter.fetchChangesIfStarted()
+            await cloudKitAdapter.fetchChangesIfStarted(userInitiated: true)
         }
         store.onSyncTransportChanged = { [cloudKitAdapter] mode in
             if mode == .icloud {

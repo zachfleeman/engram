@@ -177,7 +177,7 @@ struct EngramIOSApp: App {
             await cloudKitAdapter.syncNow()
         }
         EngramIOSPushBridge.shared.onCloudKitPush = { [cloudKitAdapter] in
-            await cloudKitAdapter.fetchChangesIfStarted()
+            await cloudKitAdapter.fetchChangesIfStarted(userInitiated: true)
         }
         store.onSyncTransportChanged = { [cloudKitAdapter] mode in
             if mode == .icloud {
@@ -245,10 +245,11 @@ private struct IOSAppearanceHost: View {
         )
         .task(id: "\(preferences.syncMode.rawValue)-\(scenePhase)") {
             guard preferences.syncMode == .icloud, scenePhase == .active else { return }
+            await cloudKitAdapter.fetchChangesIfStarted(userInitiated: true)
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: .seconds(60))
                 guard !Task.isCancelled else { break }
-                await cloudKitAdapter.fetchChangesIfStarted()
+                await cloudKitAdapter.fetchChangesIfStarted(userInitiated: false)
             }
         }
     }

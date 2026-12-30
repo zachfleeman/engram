@@ -1,5 +1,6 @@
 import Foundation
 import CloudKit
+import Network
 import Security
 import EngramCore
 
@@ -101,6 +102,8 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     private var blobMimeHints: [String: String] = [:]
     private var blobEncryptedHints: [String: Bool] = [:]
     private var fastSendTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var wasNetworkOffline: Bool = false
     public var onStatusChange: (@Sendable (CloudKitSyncStatus) -> Void)?
 
     public init(
@@ -124,6 +127,47 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
                 try? fm.removeItem(at: file)
             }
         }
+    }
+
+    deinit {
+        lock.withLock {
+            fastSendTask?.cancel()
+            fastSendTask = nil
+            pathMonitor?.cancel()
+            pathMonitor = nil
+        }
+    }
+
+    private func startNetworkRecoveryMonitor() {
+        lock.withLock {
+            guard pathMonitor == nil else { return }
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                guard let self else { return }
+                let satisfied = (path.status == .satisfied)
+                let shouldSync = self.lock.withLock { () -> Bool in
+                    let recovered = satisfied && self.wasNetworkOffline
+                    self.wasNetworkOffline = !satisfied
+                    return recovered
+                }
+                if shouldSync {
+                    Task { [weak self] in
+                        await self?.syncNow()
+                    }
+                }
+            }
+            monitor.start(queue: DispatchQueue(label: "com.zfleeman.engram.cloudkit.network", qos: .utility))
+            pathMonitor = monitor
+        }
+    }
+
+    private static func makeUserInitiatedGroup(name: String) -> CKOperationGroup {
+        let group = CKOperationGroup()
+        group.name = name
+        let config = CKOperation.Configuration()
+        config.qualityOfService = .userInitiated
+        group.defaultConfiguration = config
+        return group
     }
 
     // MARK: - Record IDs
@@ -307,6 +351,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
                 await enqueueAllLocalRecords(into: syncEngine)
             }
 
+            startNetworkRecoveryMonitor()
             onStatusChange?(.idle)
             await syncNow()
         } catch {
@@ -373,8 +418,12 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             fastSendTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(400))
                 guard !Task.isCancelled, let self, let engine = self.ckSyncEngine else { return }
+                let options = CKSyncEngine.SendChangesOptions(
+                    scope: .all,
+                    operationGroup: Self.makeUserInitiatedGroup(name: "EngramFastSend")
+                )
                 do {
-                    try await engine.sendChanges()
+                    try await engine.sendChanges(options)
                 } catch {
                     // CKSyncEngine retains pending changes and retries automatically when network recovers.
                 }
@@ -454,10 +503,19 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
         scheduleFastSend()
     }
 
-    /// Lightweight token-based fetch used as a foreground safety net alongside APNs silent pushes.
-    public func fetchChangesIfStarted() async {
+    /// Lightweight token-based fetch triggered on APNs silent pushes, foreground resume,
+    /// and gentle periodic safety-net intervals.
+    public func fetchChangesIfStarted(userInitiated: Bool = false) async {
         guard let ckSyncEngine else { return }
-        try? await ckSyncEngine.fetchChanges()
+        if userInitiated {
+            let options = CKSyncEngine.FetchChangesOptions(
+                scope: .all,
+                operationGroup: Self.makeUserInitiatedGroup(name: "EngramFetch")
+            )
+            try? await ckSyncEngine.fetchChanges(options)
+        } else {
+            try? await ckSyncEngine.fetchChanges()
+        }
     }
 
     public func syncNow() async {
@@ -467,8 +525,16 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
         }
         onStatusChange?(.syncing)
         do {
-            try await ckSyncEngine.fetchChanges()
-            try await ckSyncEngine.sendChanges()
+            let fetchOptions = CKSyncEngine.FetchChangesOptions(
+                scope: .all,
+                operationGroup: Self.makeUserInitiatedGroup(name: "EngramSyncNowFetch")
+            )
+            let sendOptions = CKSyncEngine.SendChangesOptions(
+                scope: .all,
+                operationGroup: Self.makeUserInitiatedGroup(name: "EngramSyncNowSend")
+            )
+            try await ckSyncEngine.fetchChanges(fetchOptions)
+            try await ckSyncEngine.sendChanges(sendOptions)
             onStatusChange?(.synced(Date()))
         } catch {
             onStatusChange?(.error(error.localizedDescription))

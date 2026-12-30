@@ -254,6 +254,11 @@ struct IOSNoteListView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(theme.listBgColor)
+        .refreshable {
+            if preferences.syncMode == .icloud {
+                await store.onSyncCloudKitNow?()
+            }
+        }
     }
 
     @ViewBuilder
