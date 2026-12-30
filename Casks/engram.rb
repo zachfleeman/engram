@@ -1,6 +1,6 @@
 cask "engram" do
-  version "0.1.0"
-  sha256 "4f9ccd88b44f992488c9878d70c0f6387f98cef573fd8c75d22226cf1f02d060"
+  version "0.1.1"
+  sha256 "3e52d1f9bafd3a6b32f3c1f38389ad364ceef61f19e00802e1e86239593b3fe2"
 
   url "https://github.com/zachfleeman/engram/releases/download/v#{version}/Engram-#{version}.zip"
   name "Engram"
