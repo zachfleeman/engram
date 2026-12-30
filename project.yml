@@ -76,6 +76,8 @@ targets:
     sources:
       - path: Sources/EngramApp
       - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Resources/Fonts
         buildPhase: resources
         type: folder
@@ -203,6 +205,8 @@ targets:
       - path: Sources/EngramApp/Views/VersionHistorySheet.swift
       - path: Sources/EngramApp/Views/ConflictCompareSheet.swift
       - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Resources/Fonts
         buildPhase: resources
         type: folder
