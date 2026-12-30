@@ -35,6 +35,12 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
     public var theme: EngramTheme = .graphite
     public var typography: TypographySettings = TypographySettings()
     public var activeSelection: NSRange = NSRange(location: 0, length: 0)
+    public var isEditorFocused: Bool = false
+    #if os(iOS)
+    public var containerLeftInset: CGFloat = 34
+    #else
+    public var containerLeftInset: CGFloat = 44
+    #endif
     public var isMouseDragging: Bool = false
     public var isMarkedTextActive: Bool = false
     public var foldedKeys: Set<String> = []
@@ -309,10 +315,16 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
         let isEmptyParagraph = sub.length == 0 || (sub.length == 1 && (sub.string as NSString).character(at: 0) == 0x0A)
         let spansInPara = intersectingSpans(for: range)
 
+        // Check whether selection touches this paragraph (excluding trailing newline so caret on line N+1 never reveals line N!)
+        let contentTouchRange = contentRangeExcludingTrailingNewline(range, in: storage.string)
+        let paraTouched = !isMouseDragging && selectionTouches(contentTouchRange)
+
         // Paragraph style pinning minimum line height so marker-only lines never collapse vertically,
-        // while keeping standalone blank lines compact so Markdown paragraphs don't leave giant chasms.
+        // while keeping untouched standalone blank lines compact so Markdown paragraphs don't leave giant chasms.
+        // Skip the compact height cap when the focused caret sits on this empty line so the caret renders
+        // at full body height and typing the first character never causes a vertical jump.
         let paraStyle = NSMutableParagraphStyle()
-        if isEmptyParagraph && spansInPara.isEmpty {
+        if isEmptyParagraph && spansInPara.isEmpty && !(isEditorFocused && paraTouched) {
             paraStyle.lineHeightMultiple = 1.0
             paraStyle.minimumLineHeight = max(10, baseFontSize * 0.72)
             paraStyle.maximumLineHeight = max(12, baseFontSize * 0.85)
@@ -334,10 +346,6 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
                 .paragraphStyle: paraStyle
             ], range: fullLocal)
         }
-
-        // Check whether selection touches this paragraph (excluding trailing newline so caret on line N+1 never reveals line N!)
-        let contentTouchRange = contentRangeExcludingTrailingNewline(range, in: storage.string)
-        let paraTouched = !isMouseDragging && selectionTouches(contentTouchRange)
 
         // Hosted Inline Block Views (Images, GIFs, PDFs, Videos, Files, Link Previews, Interactive Grid Tables)
         // Rendered via same-length display-copy U+FFFC substitution when Hide Markdown is active and caret is outside!
@@ -420,7 +428,7 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
                 ], range: localRange)
                 // Keep `# ` out of text flow in Hide mode unless caret specifically enters the `#` marker range,
                 // so clicking into a heading title never shifts the heading sideways!
-                let markerTouched = !isMouseDragging && span.syntaxRanges.contains { syn in
+                let markerTouched = isEditorFocused && !isMouseDragging && span.syntaxRanges.contains { syn in
                     activeSelection.location >= syn.location && activeSelection.location < NSMaxRange(syn)
                 }
                 applyMarkerStyle(span.syntaxRanges, in: range, to: sub, collapse: hideMode && !markerTouched, markerColor: markerColor)
@@ -720,6 +728,7 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
     ) -> NSTextLayoutFragment {
         var deco = ParagraphDecoration()
         deco.hideMarkup = (typography.markupMode == .hide)
+        deco.containerLeftInset = containerLeftInset
 
         if let tcs = textLayoutManager.textContentManager as? NSTextContentStorage,
            let elemRange = textElement.elementRange,
@@ -891,6 +900,8 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
                 }
                 #if os(macOS)
                 att.onQuickLook = { url in EngramQuickLookCoordinator.shared.preview(url: url) }
+                #else
+                att.onQuickLook = { url in PlatformURLOpener.open(url) }
                 #endif
                 att.onRemoveAttachment = { [weak self] in
                     self?.onRemoveAttachmentRange?(spanRange)
@@ -910,6 +921,8 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
                 let att = cachedAttachment(id: blockID, payload: payload)
                 #if os(macOS)
                 att.onQuickLook = { url in EngramQuickLookCoordinator.shared.preview(url: url) }
+                #else
+                att.onQuickLook = { url in PlatformURLOpener.open(url) }
                 #endif
                 att.onRemoveAttachment = { [weak self] in
                     self?.onRemoveAttachmentRange?(spanRange)
@@ -1001,6 +1014,7 @@ public final class EngramTextContentStorageDelegate: NSObject, @preconcurrency N
 
     /// Boundary-inclusive check: touching either edge of a construct reveals its syntax cleanly.
     private func selectionTouches(_ target: NSRange) -> Bool {
+        guard isEditorFocused else { return false }
         let selStart = activeSelection.location
         let selEnd = NSMaxRange(activeSelection)
         let tStart = target.location

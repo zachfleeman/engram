@@ -234,11 +234,71 @@ public final class EngramTextView: NSTextView {
         applyEditorSettings()
     }
 
+    public override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            contentDelegate.isEditorFocused = true
+            if !isProgrammaticUpdate {
+                if NSApp.currentEvent?.type != .leftMouseDown {
+                    contentDelegate.recomputeHiddenTableFollowers(text: string, doc: contentDelegate.parsedDocument)
+                    refreshDisplayAttributes()
+                } else {
+                    // Defer expansion during a left-mouse click until mouseDown -> setSelectedRanges updates
+                    // activeSelection so hidden frontmatter/tables at offset 0 never shift the click target.
+                    let selBefore = selectedRange()
+                    Task { @MainActor [weak self] in
+                        guard let self, self.contentDelegate.isEditorFocused else { return }
+                        if self.selectedRange() == selBefore {
+                            self.contentDelegate.recomputeHiddenTableFollowers(text: self.string, doc: self.contentDelegate.parsedDocument)
+                            self.refreshDisplayAttributes()
+                        }
+                    }
+                }
+            }
+        }
+        return ok
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            contentDelegate.isEditorFocused = false
+            if !isProgrammaticUpdate {
+                contentDelegate.recomputeHiddenTableFollowers(text: string, doc: contentDelegate.parsedDocument)
+                refreshDisplayAttributes()
+            }
+        }
+        return ok
+    }
+
     public func loadDocument(text: String, foldedKeys: Set<String> = [], resetUndo: Bool = true) {
         isProgrammaticUpdate = true
         defer { isProgrammaticUpdate = false }
 
         let priorSelection = selectedRange()
+
+        let newLen = (text as NSString).length
+        let targetSel: NSRange
+        if resetUndo {
+            undoManager?.removeAllActions()
+            if vimModeEnabled {
+                vimEngine.reset(to: .normal)
+            }
+            if window?.firstResponder === self {
+                window?.makeFirstResponder(nil)
+            }
+            targetSel = NSRange(location: 0, length: 0)
+        } else {
+            let loc = min(max(0, priorSelection.location), newLen)
+            let len = min(max(0, priorSelection.length), newLen - loc)
+            targetSel = NSRange(location: loc, length: len)
+        }
+
+        // Update focus & selection BEFORE rebuilding document index so hidden frontmatter/tables
+        // are never evaluated against the previous note's selection.
+        contentDelegate.isEditorFocused = resetUndo ? false : (window?.firstResponder === self)
+        contentDelegate.activeSelection = targetSel
+        previousRevealedRange = targetSel
 
         contentDelegate.clearAttachmentCache()
         contentDelegate.foldedKeys = foldedKeys
@@ -251,23 +311,18 @@ public final class EngramTextView: NSTextView {
         textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
         typingAttributes = attrs
 
-        let newLen = (text as NSString).length
-        let targetSel: NSRange
-        if resetUndo {
-            undoManager?.removeAllActions()
-            if vimModeEnabled {
-                vimEngine.reset(to: .normal)
-            }
-            targetSel = NSRange(location: 0, length: 0)
-        } else {
-            let loc = min(max(0, priorSelection.location), newLen)
-            let len = min(max(0, priorSelection.length), newLen - loc)
-            targetSel = NSRange(location: loc, length: len)
-        }
         setSelectedRange(targetSel)
-        contentDelegate.activeSelection = targetSel
         refreshDisplayAttributes()
         updateCenteredInsets()
+        if resetUndo {
+            if let scrollView = enclosingScrollView {
+                let topPoint = NSPoint(x: 0, y: -scrollView.contentInsets.top)
+                scrollView.contentView.scroll(to: topPoint)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            } else {
+                scroll(.zero)
+            }
+        }
         updateActiveHeading(at: targetSel.location)
     }
 
@@ -432,12 +487,14 @@ public final class EngramTextView: NSTextView {
 
     public func updateCenteredInsets() {
         guard let scrollWidth = enclosingScrollView?.contentSize.width, scrollWidth > 0 else {
+            contentDelegate.containerLeftInset = 44
             textContainerInset = NSSize(width: 44, height: 32)
             return
         }
         let maxW = CGFloat(typography.maxLineWidth)
         let horizontal = max(44, floor((scrollWidth - maxW) / 2))
         let vertical: CGFloat = typography.typewriterMode ? max(40, (enclosingScrollView?.contentSize.height ?? 400) * 0.42) : 36
+        contentDelegate.containerLeftInset = horizontal
         if abs(textContainerInset.width - horizontal) > 1 || abs(textContainerInset.height - vertical) > 1 {
             textContainerInset = NSSize(width: horizontal, height: vertical)
         }
@@ -512,15 +569,15 @@ public final class EngramTextView: NSTextView {
             let oldMultiline = previousMultilineRanges
             let oldFolds = previousFoldSectionRanges
 
+            let sel = selectedRange()
+            contentDelegate.activeSelection = sel
+            previousRevealedRange = sel
+
             contentDelegate.rebuildDocumentIndex(from: string)
             let newMultiline = contentDelegate.multilineBlockSpans.map(\.range)
             let newFolds = contentDelegate.parsedDocument.foldableSections.map(\.headerLineRange)
             previousMultilineRanges = newMultiline
             previousFoldSectionRanges = newFolds
-
-            let sel = selectedRange()
-            contentDelegate.activeSelection = sel
-            previousRevealedRange = sel
 
             // Incremental invalidation: only full-invalidate when multiline blocks/folds structurally changed
             let structuralChange = (oldMultiline.count != newMultiline.count) || (oldFolds.count != newFolds.count) || !contentDelegate.foldedKeys.isEmpty
@@ -571,6 +628,13 @@ public final class EngramTextView: NSTextView {
             return
         }
 
+        if let win = window {
+            contentDelegate.isEditorFocused = (win.firstResponder === self)
+        } else {
+            // Headless unit tests place selections directly without an attached NSWindow.
+            contentDelegate.isEditorFocused = true
+        }
+
         let hiddenChanged = contentDelegate.recomputeHiddenTableFollowers(text: string, doc: contentDelegate.parsedDocument)
         // Auto-unfold if caret lands inside a folded section
         let blocking = contentDelegate.foldKeysContaining(location: sel.location)
@@ -583,8 +647,9 @@ public final class EngramTextView: NSTextView {
             refreshDisplayAttributes()
         } else if hiddenChanged {
             refreshDisplayAttributes()
-        } else if typography.markupMode == .hide {
-            // Refresh old & new lines PLUS any multi-line blocks (tables, math, mermaid, code, callouts) touched!
+        } else {
+            // Refresh old & new lines PLUS any multi-line blocks (tables, math, mermaid, code, callouts) touched,
+            // as well as empty lines whose caret height transitions when the caret enters/leaves.
             let ns = string as NSString
             let maxLen = ns.length
             if maxLen > 0 {
@@ -592,16 +657,19 @@ public final class EngramTextView: NSTextView {
                 let newClamped = NSRange(location: min(sel.location, maxLen), length: min(sel.length, max(0, maxLen - min(sel.location, maxLen))))
                 let oldLine = ns.lineRange(for: oldClamped)
                 let newLine = ns.lineRange(for: newClamped)
-                var dirty = NSUnionRange(oldLine, newLine)
-                for span in contentDelegate.multilineBlockSpans {
-                    if NSIntersectionRange(span.range, oldLine).length > 0
-                        || NSIntersectionRange(span.range, newLine).length > 0
-                        || (oldClamped.location >= span.range.location && oldClamped.location <= NSMaxRange(span.range))
-                        || (newClamped.location >= span.range.location && newClamped.location <= NSMaxRange(span.range)) {
-                        dirty = NSUnionRange(dirty, span.range)
+                let touchesEmptyLine = (oldLine.length <= 1) || (newLine.length <= 1)
+                if typography.markupMode == .hide || touchesEmptyLine {
+                    var dirty = NSUnionRange(oldLine, newLine)
+                    for span in contentDelegate.multilineBlockSpans {
+                        if NSIntersectionRange(span.range, oldLine).length > 0
+                            || NSIntersectionRange(span.range, newLine).length > 0
+                            || (oldClamped.location >= span.range.location && oldClamped.location <= NSMaxRange(span.range))
+                            || (newClamped.location >= span.range.location && newClamped.location <= NSMaxRange(span.range)) {
+                            dirty = NSUnionRange(dirty, span.range)
+                        }
                     }
+                    refreshDisplayAttributes(in: dirty)
                 }
-                refreshDisplayAttributes(in: dirty)
             }
         }
 
@@ -1464,11 +1532,18 @@ public final class EngramTextView: NSTextView {
             }
         }
 
-        // Check `#tag` at word boundary
+        // Check `#tag` at word boundary (require at least 1 non-whitespace character after `#`
+        // and never trigger for a line-start heading `# ` prefix)
         if let hashIdx = prefix.lastIndex(of: "#") {
             let before = hashIdx > prefix.startIndex ? prefix[prefix.index(before: hashIdx)] : " "
             let after = String(prefix[prefix.index(after: hashIdx)...])
-            if (before == " " || before == "\t" || hashIdx == prefix.startIndex) && !after.contains(" ") && !after.hasPrefix("#") {
+            let isValidTagBoundary = (before == " " || before == "\t" || hashIdx == prefix.startIndex)
+            let isHeadingPrefix = hashIdx == prefix.startIndex && (after.isEmpty || after.first?.isWhitespace == true)
+            if isValidTagBoundary
+                && !isHeadingPrefix
+                && !after.isEmpty
+                && !after.contains(where: \.isWhitespace)
+                && !after.hasPrefix("#") {
                 let startOffset = lineRange.location + (String(prefix[..<hashIdx]) as NSString).length
                 let replaceRange = NSRange(location: startOffset, length: sel.location - startOffset)
                 let rect = firstRect(forCharacterRange: sel, actualRange: nil)
@@ -1745,7 +1820,12 @@ public final class EngramEditorController {
     }
 
     public func focusEditor() {
-        textView?.window?.makeFirstResponder(textView)
+        guard let tv = textView else { return }
+        if tv.window?.makeFirstResponder(tv) == true && !tv.contentDelegate.isEditorFocused {
+            tv.contentDelegate.isEditorFocused = true
+            tv.contentDelegate.recomputeHiddenTableFollowers(text: tv.string, doc: tv.contentDelegate.parsedDocument)
+            tv.refreshDisplayAttributes()
+        }
     }
 }
 #endif

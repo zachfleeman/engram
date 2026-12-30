@@ -18,6 +18,8 @@ struct IOSSidebarView: View {
     @State private var iconSearchText: String = ""
 
     var body: some View {
+        let explicitColorScheme: ColorScheme? = store.preferences.followSystemAppearance ? nil : (theme.isDark ? .dark : .light)
+
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
@@ -35,7 +37,8 @@ struct IOSSidebarView: View {
                                 Spacer()
                             }
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -128,6 +131,8 @@ struct IOSSidebarView: View {
             set: { if !$0 { renamingTagPath = nil } }
         )) {
             TextField("Tag name", text: $renameDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
             Button("Rename") {
                 if let old = renamingTagPath {
                     let clean = renameDraft.trimmingCharacters(in: CharacterSet(charactersIn: "# /"))
@@ -145,7 +150,7 @@ struct IOSSidebarView: View {
         )) {
             if let path = iconPickerTagPath {
                 tagIconPickerSheet(for: path)
-                    .preferredColorScheme(theme.isDark ? .dark : .light)
+                    .preferredColorScheme(explicitColorScheme)
                     .tint(theme.accentColor)
             }
         }
@@ -159,7 +164,7 @@ struct IOSSidebarView: View {
             || store.counts.locked > 0
         let selected = store.activeSection == .notes
 
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             if hasSubsections {
                 Button {
                     withAnimation(.easeOut(duration: 0.2)) {
@@ -170,11 +175,10 @@ struct IOSSidebarView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(theme.sidebarDimColor.opacity(0.75))
                         .rotationEffect(.degrees(isNotesExpanded ? 90 : 0))
-                        .frame(width: 22, height: 28)
+                        .frame(width: 26, height: 40)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            } else {
-                Spacer().frame(width: 22)
             }
 
             Button {
@@ -199,13 +203,14 @@ struct IOSSidebarView: View {
                             .monospacedDigit()
                     }
                 }
+                .padding(.leading, hasSubsections ? 2 : 28)
+                .padding(.trailing, 14)
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 14)
-        .frame(height: 40)
+        .padding(.leading, 4)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(selected ? theme.sidebarSelectionColor : Color.clear)
@@ -241,12 +246,13 @@ struct IOSSidebarView: View {
                 Spacer()
             }
             .padding(.horizontal, 14)
-            .frame(height: 38)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(selected ? theme.sidebarSelectionColor : Color.clear)
             )
             .padding(.horizontal, 10)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -285,12 +291,13 @@ struct IOSSidebarView: View {
                 }
                 .padding(.leading, 14 + indent)
                 .padding(.trailing, 14)
-                .frame(height: indent > 0 ? 36 : 40)
+                .frame(maxWidth: .infinity, minHeight: indent > 0 ? 38 : 40, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(selected ? theme.sidebarSelectionColor : Color.clear)
                 )
                 .padding(.horizontal, 10)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .contextMenu {
@@ -311,7 +318,7 @@ struct IOSSidebarView: View {
 
         return AnyView(
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
+                HStack(spacing: 0) {
                     if hasChildren {
                         Button {
                             withAnimation(.easeOut(duration: 0.2)) {
@@ -323,11 +330,11 @@ struct IOSSidebarView: View {
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(theme.sidebarDimColor.opacity(0.75))
                                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                                .frame(width: 22, height: 28)
+                                .frame(width: 24, height: 38)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                    } else {
-                        Spacer().frame(width: 22)
+                        .padding(.leading, CGFloat(depth) * 16 + 6)
                     }
 
                     Button {
@@ -353,13 +360,13 @@ struct IOSSidebarView: View {
                                     .monospacedDigit()
                             }
                         }
+                        .padding(.leading, hasChildren ? 2 : CGFloat(depth) * 16 + 32)
+                        .padding(.trailing, 14)
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.leading, CGFloat(depth) * 16 + 6)
-                .padding(.trailing, 14)
-                .frame(height: 38)
                 .background(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(isSelected ? theme.sidebarSelectionColor : Color.clear)

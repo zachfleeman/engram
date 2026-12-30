@@ -11,12 +11,17 @@ struct VersionHistorySheet: View {
     let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var selectedRevisionID: String?
     @State private var displayMode: DisplayMode = .diff
     @State private var loadedBodies: [String: String] = [:]
     @State private var isLoadingBody: Bool = false
     @State private var diffLines: [LineDiffEntry] = []
+    #if os(macOS)
     @FocusState private var isListFocused: Bool
+    #endif
 
     private enum DisplayMode: String, CaseIterable {
         case diff = "Diff"
@@ -67,6 +72,66 @@ struct VersionHistorySheet: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        macOSBody
+            .onAppear {
+                if selectedRevisionID == nil {
+                    selectedRevisionID = revisions.first?.id
+                }
+                if !revisions.isEmpty {
+                    isListFocused = true
+                }
+            }
+            .onChange(of: revisions) { _, updated in
+                if let currentID = selectedRevisionID, !updated.contains(where: { $0.id == currentID }) {
+                    selectedRevisionID = updated.first?.id
+                } else if selectedRevisionID == nil {
+                    selectedRevisionID = updated.first?.id
+                }
+            }
+            .onChange(of: currentBody) { _, _ in
+                if let id = selectedRevisionID, let body = loadedBodies[id] {
+                    diffLines = Self.computeLineDiff(from: currentBody, to: body)
+                }
+            }
+            .task(id: selectedRevisionID) {
+                await loadSelectedRevision()
+            }
+            .onKeyPress(.upArrow) {
+                moveSelection(delta: -1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                moveSelection(delta: 1)
+                return .handled
+            }
+        #else
+        iosBody
+            .onAppear {
+                if selectedRevisionID == nil {
+                    selectedRevisionID = revisions.first?.id
+                }
+            }
+            .onChange(of: revisions) { _, updated in
+                if let currentID = selectedRevisionID, !updated.contains(where: { $0.id == currentID }) {
+                    selectedRevisionID = updated.first?.id
+                } else if selectedRevisionID == nil {
+                    selectedRevisionID = updated.first?.id
+                }
+            }
+            .onChange(of: currentBody) { _, _ in
+                if let id = selectedRevisionID, let body = loadedBodies[id] {
+                    diffLines = Self.computeLineDiff(from: currentBody, to: body)
+                }
+            }
+            .task(id: selectedRevisionID) {
+                await loadSelectedRevision()
+            }
+        #endif
+    }
+
+    #if os(macOS)
+    private var macOSBody: some View {
         VStack(spacing: 0) {
             headerBar
 
@@ -102,38 +167,160 @@ struct VersionHistorySheet: View {
         }
         .frame(width: 720, height: 480)
         .background(theme.editorBgColor)
-        .onAppear {
-            if selectedRevisionID == nil {
-                selectedRevisionID = revisions.first?.id
+    }
+    #endif
+
+    #if os(iOS)
+    private var iosBody: some View {
+        NavigationStack {
+            Group {
+                if revisions.isEmpty {
+                    ContentUnavailableView("No History", systemImage: "clock.arrow.circlepath")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(theme.editorBgColor)
+                } else if horizontalSizeClass == .regular {
+                    HStack(spacing: 0) {
+                        revisionListPane
+                            .frame(width: 210)
+
+                        Rectangle()
+                            .fill(theme.hairlineColor)
+                            .frame(width: 0.5)
+
+                        VStack(spacing: 0) {
+                            HStack {
+                                if let rev = selectedRevision {
+                                    Text(Self.formattedTimestamp(for: rev.createdAt))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(theme.dimTextColor)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                viewModePicker
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(theme.listBgColor)
+
+                            Rectangle()
+                                .fill(theme.hairlineColor)
+                                .frame(height: 0.5)
+
+                            contentPane
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 10) {
+                            Menu {
+                                ForEach(revisions) { rev in
+                                    Button {
+                                        selectedRevisionID = rev.id
+                                    } label: {
+                                        if rev.id == selectedRevisionID {
+                                            Label(Self.formattedTimestamp(for: rev.createdAt), systemImage: "checkmark")
+                                        } else {
+                                            Text(Self.formattedTimestamp(for: rev.createdAt))
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(theme.dimTextColor)
+                                    Text(selectedRevision.map { Self.formattedTimestamp(for: $0.createdAt) } ?? "Select Version")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(theme.textColor)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(theme.dimTextColor)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(theme.editorBgColor)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(theme.hairlineColor, lineWidth: 0.5)
+                                )
+                            }
+                            .accessibilityLabel("Select revision")
+
+                            Spacer(minLength: 6)
+
+                            viewModePicker
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(theme.listBgColor)
+
+                        Rectangle()
+                            .fill(theme.hairlineColor)
+                            .frame(height: 0.5)
+
+                        contentPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
             }
-            if !revisions.isEmpty {
-                isListFocused = true
+            .background(theme.editorBgColor)
+            .navigationTitle(noteTitle.isEmpty ? "Version History" : noteTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(theme.listBgColor, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(theme.isDark ? .dark : .light, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        onDismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Restore") {
+                        if let id = selectedRevisionID {
+                            onRestore(id)
+                        }
+                    }
+                    .disabled(selectedRevisionID == nil)
+                }
             }
-        }
-        .onChange(of: revisions) { _, updated in
-            if let currentID = selectedRevisionID, !updated.contains(where: { $0.id == currentID }) {
-                selectedRevisionID = updated.first?.id
-            } else if selectedRevisionID == nil {
-                selectedRevisionID = updated.first?.id
-            }
-        }
-        .onChange(of: currentBody) { _, _ in
-            if let id = selectedRevisionID, let body = loadedBodies[id] {
-                diffLines = Self.computeLineDiff(from: currentBody, to: body)
-            }
-        }
-        .task(id: selectedRevisionID) {
-            await loadSelectedRevision()
-        }
-        .onKeyPress(.upArrow) {
-            moveSelection(delta: -1)
-            return .handled
-        }
-        .onKeyPress(.downArrow) {
-            moveSelection(delta: 1)
-            return .handled
         }
     }
+
+    private var viewModePicker: some View {
+        Picker("View Mode", selection: $displayMode) {
+            ForEach(DisplayMode.allCases, id: \.self) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 112)
+        .accessibilityLabel("Revision view mode")
+    }
+
+    private static func formattedTimestamp(for createdAtMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(createdAtMs) / 1000.0)
+        let cal = Calendar.current
+        let day: String
+        if cal.isDateInToday(date) {
+            day = "Today"
+        } else if cal.isDateInYesterday(date) {
+            day = "Yesterday"
+        } else if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+            day = date.formatted(.dateTime.month(.abbreviated).day())
+        } else {
+            day = date.formatted(.dateTime.month(.abbreviated).day().year())
+        }
+        let time = date.formatted(date: .omitted, time: .shortened)
+        return "\(day), \(time)"
+    }
+    #endif
 
     private var headerBar: some View {
         HStack(spacing: 12) {
@@ -186,9 +373,11 @@ struct VersionHistorySheet: View {
             .padding(.vertical, 4)
         }
         .background(theme.listBgColor)
+        #if os(macOS)
         .focusable()
         .focused($isListFocused)
         .focusEffectDisabled()
+        #endif
     }
 
     @ViewBuilder

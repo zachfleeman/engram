@@ -209,6 +209,8 @@ public struct SpatialCanvasView: View {
     public let onOpenNote: (@MainActor (String) -> Void)?
     public let onSave: @MainActor (CanvasDocument) -> Void
 
+    private let initialDocument: CanvasDocument
+
     @State private var document: CanvasDocument
     @State private var panOffset: CGSize = .zero
     @State private var dragStartPan: CGSize = .zero
@@ -222,6 +224,7 @@ public struct SpatialCanvasView: View {
 
     @State private var pendingEdgeStart: (nodeID: String, side: CanvasSide)? = nil
     @State private var pendingEdgePointerWorld: CGPoint? = nil
+    @State private var connectingFromNodeID: String? = nil
 
     @State private var creationWorldPoint: CGPoint? = nil
     @State private var isShowingNotePicker = false
@@ -234,6 +237,7 @@ public struct SpatialCanvasView: View {
         onOpenNote: (@MainActor (String) -> Void)? = nil,
         onSave: @escaping @MainActor (CanvasDocument) -> Void
     ) {
+        self.initialDocument = document
         self.availableNotes = availableNotes
         self.theme = theme
         self.onOpenNote = onOpenNote
@@ -302,6 +306,7 @@ public struct SpatialCanvasView: View {
                 }
                 .onTapGesture {
                     selectedNodeID = nil
+                    connectingFromNodeID = nil
                 }
 
                 // Interactive cards layer
@@ -309,62 +314,177 @@ public struct SpatialCanvasView: View {
                     cardView(for: node, viewportSize: geo.size)
                 }
 
-                // Hover-only minimal board controls (top-right)
-                if isCanvasHovering {
-                    HStack(spacing: 6) {
-                        Button("+ Text") {
-                            let centerWorld = screenToWorld(
-                                CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5),
-                                in: geo.size
-                            )
-                            insertTextCard(at: centerWorld)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(textCol)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(codeBg.opacity(0.94)))
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(hairline, lineWidth: 1))
+                // Board controls (hover-only on macOS, always accessible on iOS)
+                #if os(iOS)
+                let showBoardControls = true
+                #else
+                let showBoardControls = isCanvasHovering || connectingFromNodeID != nil
+                #endif
+                if showBoardControls {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 6) {
+                            if connectingFromNodeID != nil {
+                                Text("Tap target card")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.95)))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(accent, lineWidth: 1))
 
-                        if !availableNotes.isEmpty {
-                            Button("+ Note") {
-                                creationWorldPoint = screenToWorld(
-                                    CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5),
-                                    in: geo.size
-                                )
-                                isShowingNotePicker = true
+                                Button("Cancel") {
+                                    connectingFromNodeID = nil
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(textCol)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.95)))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
+                            } else {
+                                Button("+ Text") {
+                                    let centerWorld = screenToWorld(
+                                        CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5),
+                                        in: geo.size
+                                    )
+                                    insertTextCard(at: centerWorld)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(textCol)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.94)))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
+
+                                if !availableNotes.isEmpty {
+                                    Button("+ Note") {
+                                        creationWorldPoint = screenToWorld(
+                                            CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5),
+                                            in: geo.size
+                                        )
+                                        isShowingNotePicker = true
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(textCol)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.94)))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
+                                }
+
+                                if panOffset != .zero || abs(zoomScale - 1.0) > 0.02 {
+                                    Button("1:1") {
+                                        panOffset = .zero
+                                        dragStartPan = .zero
+                                        zoomScale = 1.0
+                                        gestureBaseZoom = 1.0
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(dimCol)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.94)))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(textCol)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(codeBg.opacity(0.94)))
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(hairline, lineWidth: 1))
                         }
 
-                        if panOffset != .zero || abs(zoomScale - 1.0) > 0.02 {
-                            Button("1:1") {
-                                panOffset = .zero
-                                dragStartPan = .zero
-                                zoomScale = 1.0
-                                gestureBaseZoom = 1.0
+                        #if os(iOS)
+                        if connectingFromNodeID == nil,
+                           let selID = selectedNodeID,
+                           let selectedNode = document.nodes.first(where: { $0.id == selID }) {
+                            HStack(spacing: 6) {
+                                if selectedNode.type == .file, let file = selectedNode.file, onOpenNote != nil {
+                                    Button {
+                                        openFileCard(file)
+                                    } label: {
+                                        Label("Open", systemImage: "arrow.up.right.square")
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.94)))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
+                                } else if selectedNode.type == .link,
+                                          let raw = selectedNode.url,
+                                          let url = URL(string: raw) {
+                                    Button {
+                                        PlatformURLOpener.open(url)
+                                    } label: {
+                                        Label("Open", systemImage: "safari")
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.94)))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
+                                }
+
+                                if document.nodes.count > 1 {
+                                    Button {
+                                        connectingFromNodeID = selectedNode.id
+                                    } label: {
+                                        Label("Connect", systemImage: "arrow.right.circle")
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(textCol)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.94)))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
+                                }
+
+                                Button(role: .destructive) {
+                                    removeNode(id: selectedNode.id)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color(engramHex: theme.palette.danger))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(codeBg.opacity(0.94)))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
-                            .foregroundStyle(dimCol)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(codeBg.opacity(0.94)))
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(hairline, lineWidth: 1))
                         }
+                        #endif
                     }
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .padding(12)
                 }
             }
             .coordinateSpace(name: "canvas")
+            .onChange(of: initialDocument) { _, newDocument in
+                guard document != newDocument else { return }
+                document = newDocument
+                let validIDs = Set(newDocument.nodes.map(\.id))
+                if let sel = selectedNodeID, !validIDs.contains(sel) {
+                    selectedNodeID = nil
+                }
+                if let hov = hoveredNodeID, !validIDs.contains(hov) {
+                    hoveredNodeID = nil
+                }
+                if let drag = draggingNodeID, !validIDs.contains(drag) {
+                    draggingNodeID = nil
+                }
+                if let pending = pendingEdgeStart, !validIDs.contains(pending.nodeID) {
+                    pendingEdgeStart = nil
+                    pendingEdgePointerWorld = nil
+                }
+                if let connecting = connectingFromNodeID, !validIDs.contains(connecting) {
+                    connectingFromNodeID = nil
+                }
+            }
             .popover(isPresented: $isShowingNotePicker) {
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
@@ -404,7 +524,12 @@ public struct SpatialCanvasView: View {
                     }
                 }
                 .padding(10)
+                #if os(macOS)
                 .frame(width: 220)
+                #else
+                .frame(minWidth: 220)
+                .presentationDetents([.medium])
+                #endif
             }
         }
     }
@@ -415,8 +540,16 @@ public struct SpatialCanvasView: View {
     private func cardView(for node: CanvasNode, viewportSize: CGSize) -> some View {
         let isHovered = hoveredNodeID == node.id
         let isSelected = selectedNodeID == node.id
-        let borderColor = resolveNodeColor(node.color)
-            ?? Color(engramHex: isSelected ? theme.palette.accent : theme.palette.hairline)
+        let isConnectingSource = connectingFromNodeID == node.id
+        #if os(iOS)
+        let showCardControls = isHovered || isSelected
+        #else
+        let showCardControls = isHovered
+        #endif
+        let borderColor = isConnectingSource
+            ? Color(engramHex: theme.palette.accent)
+            : (resolveNodeColor(node.color)
+                ?? Color(engramHex: isSelected ? theme.palette.accent : theme.palette.hairline))
         let bgCol = Color(engramHex: theme.palette.codeBg)
         let textCol = Color(engramHex: theme.palette.text)
         let dimCol = Color(engramHex: theme.palette.dimText)
@@ -438,6 +571,7 @@ public struct SpatialCanvasView: View {
                         .foregroundStyle(textCol)
                         .scrollContentBackground(.hidden)
                         .padding(6)
+                        .allowsHitTesting(connectingFromNodeID == nil)
 
                 case .file:
                     VStack(alignment: .leading, spacing: 5) {
@@ -450,8 +584,22 @@ public struct SpatialCanvasView: View {
                                 .foregroundStyle(textCol)
                                 .lineLimit(1)
                             Spacer()
+                            #if os(iOS)
+                            if onOpenNote != nil, let file = node.file {
+                                Button {
+                                    openFileCard(file)
+                                } label: {
+                                    Image(systemName: "arrow.up.right.square")
+                                        .font(.system(size: max(11, 13 * zoomScale)))
+                                        .foregroundStyle(accent)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Open Note")
+                            }
+                            #endif
                         }
-                        if let note = availableNotes.first(where: { $0.filePath == node.file || $0.title == node.file }),
+                        if let file = node.file,
+                           let note = resolveNote(forFile: file),
                            !note.preview.isEmpty {
                             Text(note.preview)
                                 .font(.system(size: max(9, 11 * zoomScale)))
@@ -464,7 +612,7 @@ public struct SpatialCanvasView: View {
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
                         if let file = node.file {
-                            onOpenNote?(file)
+                            openFileCard(file)
                         }
                     }
 
@@ -507,12 +655,46 @@ public struct SpatialCanvasView: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(bgCol))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(borderColor, lineWidth: isSelected ? 1.8 : 1.0)
+                    .stroke(borderColor, lineWidth: (isSelected || isConnectingSource) ? 1.8 : 1.0)
             )
             .shadow(color: Color.black.opacity(theme.isDark ? 0.28 : 0.08), radius: 5, y: 2)
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    handleCardTap(node: node)
+                }
+            )
+            .contextMenu {
+                if node.type == .file, let file = node.file, onOpenNote != nil {
+                    Button {
+                        openFileCard(file)
+                    } label: {
+                        Label("Open Note", systemImage: "doc.text")
+                    }
+                }
+                if node.type == .link, let raw = node.url, let url = URL(string: raw) {
+                    Button {
+                        PlatformURLOpener.open(url)
+                    } label: {
+                        Label("Open Link", systemImage: "safari")
+                    }
+                }
+                if document.nodes.count > 1 {
+                    Button {
+                        selectedNodeID = node.id
+                        connectingFromNodeID = node.id
+                    } label: {
+                        Label("Connect to Card…", systemImage: "arrow.right.circle")
+                    }
+                }
+                Button(role: .destructive) {
+                    removeNode(id: node.id)
+                } label: {
+                    Label("Delete Card", systemImage: "trash")
+                }
+            }
 
-            // Hover-only delete button and 4 side connection ports
-            if isHovered {
+            // Delete button and 4 side connection ports (hover on macOS; hover or selected on iOS)
+            if showCardControls {
                 VStack {
                     HStack {
                         Spacer()
@@ -522,11 +704,16 @@ public struct SpatialCanvasView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(dimCol)
+                                #if os(iOS)
+                                .frame(width: 24, height: 24)
+                                #else
                                 .frame(width: 18, height: 18)
+                                #endif
                                 .background(Circle().fill(bgCol))
                                 .overlay(Circle().stroke(borderColor, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Delete Card")
                         .offset(x: 6, y: -6)
                     }
                     Spacer()
@@ -581,41 +768,53 @@ public struct SpatialCanvasView: View {
         case .left: CGSize(width: -scaledW * 0.5, height: 0)
         }
 
-        return Circle()
-            .fill(accent)
-            .frame(width: 9, height: 9)
-            .offset(offset)
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .named("canvas"))
-                    .onChanged { value in
-                        pendingEdgeStart = (node.id, side)
-                        let originWorld = anchorPoint(for: node, side: side)
-                        pendingEdgePointerWorld = CGPoint(
-                            x: originWorld.x + value.translation.width / zoomScale,
-                            y: originWorld.y + value.translation.height / zoomScale
+        return ZStack {
+            #if os(iOS)
+            Circle()
+                .fill(Color.clear)
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
+            Circle()
+                .fill(accent)
+                .frame(width: 11, height: 11)
+            #else
+            Circle()
+                .fill(accent)
+                .frame(width: 9, height: 9)
+            #endif
+        }
+        .offset(offset)
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .named("canvas"))
+                .onChanged { value in
+                    pendingEdgeStart = (node.id, side)
+                    let originWorld = anchorPoint(for: node, side: side)
+                    pendingEdgePointerWorld = CGPoint(
+                        x: originWorld.x + value.translation.width / zoomScale,
+                        y: originWorld.y + value.translation.height / zoomScale
+                    )
+                }
+                .onEnded { _ in
+                    if let start = pendingEdgeStart,
+                       let dropWorld = pendingEdgePointerWorld,
+                       let targetNode = document.nodes.first(where: {
+                           $0.id != start.nodeID && nodeRect($0).insetBy(dx: -16, dy: -16).contains(dropWorld)
+                       }) {
+                        let targetSide = nearestSide(on: targetNode, to: dropWorld)
+                        let edge = CanvasEdge(
+                            fromNode: start.nodeID,
+                            fromSide: start.side,
+                            toNode: targetNode.id,
+                            toSide: targetSide,
+                            toEnd: .arrow
                         )
+                        document.edges.append(edge)
+                        onSave(document)
                     }
-                    .onEnded { _ in
-                        if let start = pendingEdgeStart,
-                           let dropWorld = pendingEdgePointerWorld,
-                           let targetNode = document.nodes.first(where: {
-                               $0.id != start.nodeID && nodeRect($0).insetBy(dx: -16, dy: -16).contains(dropWorld)
-                           }) {
-                            let targetSide = nearestSide(on: targetNode, to: dropWorld)
-                            let edge = CanvasEdge(
-                                fromNode: start.nodeID,
-                                fromSide: start.side,
-                                toNode: targetNode.id,
-                                toSide: targetSide,
-                                toEnd: .arrow
-                            )
-                            document.edges.append(edge)
-                            onSave(document)
-                        }
-                        pendingEdgeStart = nil
-                        pendingEdgePointerWorld = nil
-                    }
-            )
+                    pendingEdgeStart = nil
+                    pendingEdgePointerWorld = nil
+                }
+        )
     }
 
     // MARK: - Canvas Background & Edges
@@ -745,7 +944,50 @@ public struct SpatialCanvasView: View {
         document.edges.removeAll { $0.fromNode == id || $0.toNode == id }
         if selectedNodeID == id { selectedNodeID = nil }
         if hoveredNodeID == id { hoveredNodeID = nil }
+        if connectingFromNodeID == id { connectingFromNodeID = nil }
         onSave(document)
+    }
+
+    private func handleCardTap(node: CanvasNode) {
+        if let sourceID = connectingFromNodeID {
+            connectingFromNodeID = nil
+            guard sourceID != node.id,
+                  let sourceNode = document.nodes.first(where: { $0.id == sourceID }) else {
+                selectedNodeID = node.id
+                return
+            }
+            let sourceCenter = CGPoint(x: sourceNode.x + sourceNode.width * 0.5, y: sourceNode.y + sourceNode.height * 0.5)
+            let targetCenter = CGPoint(x: node.x + node.width * 0.5, y: node.y + node.height * 0.5)
+            let edge = CanvasEdge(
+                fromNode: sourceNode.id,
+                fromSide: nearestSide(on: sourceNode, to: targetCenter),
+                toNode: node.id,
+                toSide: nearestSide(on: node, to: sourceCenter),
+                toEnd: .arrow
+            )
+            document.edges.append(edge)
+            selectedNodeID = node.id
+            onSave(document)
+            return
+        }
+        selectedNodeID = node.id
+    }
+
+    private func resolveNote(forFile file: String) -> CanvasNoteItem? {
+        let displayTitle = displayName(forFile: file)
+        return availableNotes.first { note in
+            note.filePath == file
+                || note.id == file
+                || note.title == file
+                || note.title == displayTitle
+                || note.filePath.caseInsensitiveCompare(file) == .orderedSame
+                || note.title.caseInsensitiveCompare(displayTitle) == .orderedSame
+        }
+    }
+
+    private func openFileCard(_ file: String) {
+        let resolvedID = resolveNote(forFile: file)?.id ?? file
+        onOpenNote?(resolvedID)
     }
 
     private func worldToScreen(_ point: CGPoint, in size: CGSize) -> CGPoint {

@@ -137,8 +137,19 @@ public final class LibraryStore {
     public var pendingLockNoteID: String? = nil
     public var showSetPasswordForLock: Bool = false
     public var showUnlockForLock: Bool = false
+    public var presentEditorRequestID: Int = 0
+    public var dismissEditorRequestID: Int = 0
+    public var suppressAutoBiometricNoteID: String? = nil
     public var toast: ToastNotice? = nil
     public var errorMessage: String? = nil
+
+    public func requestPresentEditor() {
+        presentEditorRequestID &+= 1
+    }
+
+    public func requestDismissEditor() {
+        dismissEditorRequestID &+= 1
+    }
 
     // History
     public var backHistory: [String] = []
@@ -490,6 +501,10 @@ public final class LibraryStore {
 
         if primarySession.note?.id == id && !primarySession.isLazyDraft && selectedNoteIDs.count <= 1 {
             return
+        }
+
+        if primarySession.note?.id != id {
+            suppressAutoBiometricNoteID = nil
         }
 
         await primarySession.flushPendingSave()
@@ -1214,8 +1229,11 @@ public final class LibraryStore {
                 }
                 notifyNoteSaved(id)
             }
-            if let cur = activeNote, noteIDs.contains(cur.id) {
-                activeNote = try await engine.reader.fetchNote(id: cur.id)
+            for session in allActiveSessions {
+                if let cur = session.note, noteIDs.contains(cur.id),
+                   let reloaded = try await engine.reader.fetchNote(id: cur.id) {
+                    session.note = reloaded
+                }
             }
             await refreshAll()
         } catch {
@@ -1223,16 +1241,40 @@ public final class LibraryStore {
         }
     }
 
+    private func neighborNoteIDAfterRemoving(_ removedIDs: Set<String>, activeID: String?) -> String? {
+        guard let activeID,
+              let idx = noteSummaries.firstIndex(where: { $0.id == activeID }) else {
+            return nil
+        }
+        if idx + 1 < noteSummaries.count {
+            for candidate in noteSummaries[(idx + 1)...] where !removedIDs.contains(candidate.id) {
+                return candidate.id
+            }
+        }
+        if idx > 0 {
+            for candidate in noteSummaries[..<idx].reversed() where !removedIDs.contains(candidate.id) {
+                return candidate.id
+            }
+        }
+        return nil
+    }
+
     public func setArchived(noteIDs: Set<String>, archived: Bool) async {
         await flushPendingSave()
+        let activeID = activeNote?.id
+        let preferredNextID = activeID.map { noteIDs.contains($0) ? neighborNoteIDAfterRemoving(noteIDs, activeID: $0) : nil } ?? nil
         do {
             for id in noteIDs {
                 try await engine.writer.setArchived(id: id, archived: archived)
                 notifyNoteSaved(id)
             }
             await refreshAll()
-            if let cur = activeNote, noteIDs.contains(cur.id) {
-                if let next = noteSummaries.first {
+            if let cur = activeNote, noteIDs.contains(cur.id),
+               !noteSummaries.contains(where: { $0.id == cur.id }) {
+                requestDismissEditor()
+                if let preferredNextID, noteSummaries.contains(where: { $0.id == preferredNextID }) {
+                    await selectNote(id: preferredNextID, recordHistory: false)
+                } else if let next = noteSummaries.first {
                     await selectNote(id: next.id, recordHistory: false)
                 } else {
                     await primarySession.clear()
@@ -1253,6 +1295,8 @@ public final class LibraryStore {
 
     public func setTrashed(noteIDs: Set<String>, trashed: Bool) async {
         await flushPendingSave()
+        let activeID = activeNote?.id
+        let preferredNextID = activeID.map { noteIDs.contains($0) ? neighborNoteIDAfterRemoving(noteIDs, activeID: $0) : nil } ?? nil
         do {
             for id in noteIDs {
                 try await engine.writer.setTrashed(id: id, trashed: trashed)
@@ -1260,8 +1304,12 @@ public final class LibraryStore {
                 notifyNoteSaved(id)
             }
             await refreshAll()
-            if let cur = activeNote, noteIDs.contains(cur.id) {
-                if let next = noteSummaries.first {
+            if let cur = activeNote, noteIDs.contains(cur.id),
+               !noteSummaries.contains(where: { $0.id == cur.id }) {
+                requestDismissEditor()
+                if let preferredNextID, noteSummaries.contains(where: { $0.id == preferredNextID }) {
+                    await selectNote(id: preferredNextID, recordHistory: false)
+                } else if let next = noteSummaries.first {
                     await selectNote(id: next.id, recordHistory: false)
                 } else {
                     await primarySession.clear()
@@ -1284,6 +1332,8 @@ public final class LibraryStore {
 
     public func permanentlyDelete(noteIDs: Set<String>) async {
         await flushPendingSave()
+        let activeID = activeNote?.id
+        let preferredNextID = activeID.map { noteIDs.contains($0) ? neighborNoteIDAfterRemoving(noteIDs, activeID: $0) : nil } ?? nil
         do {
             for id in noteIDs {
                 try await engine.writer.permanentlyDeleteNote(id: id)
@@ -1292,8 +1342,11 @@ public final class LibraryStore {
             }
             await refreshAll()
             if let cur = activeNote, noteIDs.contains(cur.id) {
+                requestDismissEditor()
                 await primarySession.clear()
-                if let next = noteSummaries.first {
+                if let preferredNextID, noteSummaries.contains(where: { $0.id == preferredNextID }) {
+                    await selectNote(id: preferredNextID, recordHistory: false)
+                } else if let next = noteSummaries.first {
                     await selectNote(id: next.id, recordHistory: false)
                 }
             }
@@ -1405,8 +1458,10 @@ public final class LibraryStore {
                 notifyNoteSaved(id)
             }
             for session in allActiveSessions {
+                if session.note?.locked == true { continue }
                 if let cur = session.note, ids.contains(cur.id),
-                   let reloaded = try await engine.reader.fetchNote(id: cur.id) {
+                   let reloaded = try await engine.reader.fetchNote(id: cur.id),
+                   !reloaded.locked {
                     session.note = reloaded
                     session.parsedDoc = MarkdownParser().parse(reloaded.body)
                     session.editorController.textView?.loadDocument(text: reloaded.body, foldedKeys: session.foldKeys, resetUndo: false)
@@ -1424,7 +1479,8 @@ public final class LibraryStore {
             try await engine.writer.removeTag(tag, fromNote: id)
             notifyNoteSaved(id)
             for session in allActiveSessions where session.note?.id == id {
-                if let reloaded = try await engine.reader.fetchNote(id: id) {
+                if session.note?.locked == true { continue }
+                if let reloaded = try await engine.reader.fetchNote(id: id), !reloaded.locked {
                     session.note = reloaded
                     session.parsedDoc = MarkdownParser().parse(reloaded.body)
                     session.editorController.textView?.loadDocument(text: reloaded.body, foldedKeys: session.foldKeys, resetUndo: false)
@@ -1446,7 +1502,10 @@ public final class LibraryStore {
                 activeSection = .tag(newPath)
             }
             for session in allActiveSessions {
-                if let cur = session.note, let reloaded = try await engine.reader.fetchNote(id: cur.id) {
+                if session.note?.locked == true { continue }
+                if let cur = session.note,
+                   let reloaded = try await engine.reader.fetchNote(id: cur.id),
+                   !reloaded.locked {
                     session.note = reloaded
                     session.parsedDoc = MarkdownParser().parse(reloaded.body)
                     session.editorController.textView?.loadDocument(text: reloaded.body, foldedKeys: session.foldKeys, resetUndo: false)
@@ -1476,7 +1535,10 @@ public final class LibraryStore {
                 activeSection = .notes
             }
             for session in allActiveSessions {
-                if let cur = session.note, let reloaded = try await engine.reader.fetchNote(id: cur.id) {
+                if session.note?.locked == true { continue }
+                if let cur = session.note,
+                   let reloaded = try await engine.reader.fetchNote(id: cur.id),
+                   !reloaded.locked {
                     session.note = reloaded
                     session.parsedDoc = MarkdownParser().parse(reloaded.body)
                     session.editorController.textView?.loadDocument(text: reloaded.body, foldedKeys: session.foldKeys, resetUndo: false)
@@ -1492,7 +1554,10 @@ public final class LibraryStore {
                     }
                     await self.refreshAll()
                     for session in self.allActiveSessions {
-                        if let cur = session.note, let reloaded = try? await self.engine.reader.fetchNote(id: cur.id) {
+                        if session.note?.locked == true { continue }
+                        if let cur = session.note,
+                           let reloaded = try? await self.engine.reader.fetchNote(id: cur.id),
+                           !reloaded.locked {
                             session.note = reloaded
                             session.parsedDoc = MarkdownParser().parse(reloaded.body)
                             session.externalRevision += 1
@@ -1557,6 +1622,7 @@ public final class LibraryStore {
 
         case let .openTag(path):
             await selectSection(.tag(path))
+            requestDismissEditor()
 
         case let .jumpToFootnote(id):
             if let fn = session.parsedDoc.footnotes.first(where: { $0.id == id }),
@@ -1686,6 +1752,9 @@ public final class LibraryStore {
             }
             try await engine.writer.lockNote(id: id, keyID: activeKeyRec.keyID, dataKey: dataKey, blobStore: engine.blobStore)
             SpotlightIndexer.remove(noteID: id)
+            if allActiveSessions.contains(where: { $0.note?.id == id }) {
+                suppressAutoBiometricNoteID = id
+            }
             unlockedNoteBodies.removeValue(forKey: id)
             notifyNoteSaved(id)
             await refreshAll()
@@ -1711,6 +1780,7 @@ public final class LibraryStore {
                 }
             }
             guard unwrappedAny else { return false }
+            suppressAutoBiometricNoteID = nil
             for session in allActiveSessions {
                 await session.reloadAfterVaultUnlock()
             }
@@ -1745,6 +1815,7 @@ public final class LibraryStore {
             }
         }
         guard loaded else { return .failed }
+        suppressAutoBiometricNoteID = nil
         for session in allActiveSessions {
             await session.reloadAfterVaultUnlock()
         }
@@ -1753,6 +1824,11 @@ public final class LibraryStore {
 
     public func lockSessionNow() async {
         await flushPendingSave()
+        if let cur = activeNote, cur.locked {
+            suppressAutoBiometricNoteID = cur.id
+        } else if let otherLockedID = allActiveSessions.first(where: { $0.note?.locked == true })?.note?.id {
+            suppressAutoBiometricNoteID = otherLockedID
+        }
         unlockedKeyring.removeAll()
         unlockedNoteBodies.removeAll()
         for session in allActiveSessions {

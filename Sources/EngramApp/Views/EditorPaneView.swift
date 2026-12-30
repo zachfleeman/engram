@@ -14,13 +14,20 @@ struct EditorPaneView: View {
     let onOpenInNewWindow: (String) -> Void
     var onCloseSplit: (() -> Void)? = nil
 
+    private struct LoadedCanvasState {
+        let noteID: String
+        var document: CanvasDocument
+    }
+
     @State private var showFormatPopover = false
     @State private var showSketchSheet = false
     @State private var showAudioSheet = false
     @State private var showConflictSheet = false
+    @State private var showVersionHistorySheet = false
+    @State private var versionHistoryRevisions: [NoteRevision] = []
     @State private var conflictOriginalNote: Note? = nil
     @State private var localAddingProperty = false
-    @State private var canvasDocument: CanvasDocument? = nil
+    @State private var loadedCanvas: LoadedCanvasState? = nil
     @State private var autocompleteIndex = 0
     @State private var unlockPassword = ""
     @State private var failedUnlockCount = 0
@@ -30,6 +37,10 @@ struct EditorPaneView: View {
 
     private var addingPropertyBinding: Binding<Bool> {
         isAddingProperty ?? $localAddingProperty
+    }
+
+    private var canvasLoadKey: String {
+        "\(session.note?.id ?? "")|\(session.hasCanvasAttachment)"
     }
 
     var body: some View {
@@ -52,19 +63,30 @@ struct EditorPaneView: View {
                     let isUnlockedLockedNote = session.isUnlockedLockedNote
                     if note.locked && !isUnlockedLockedNote {
                         lockedNoteScreen(for: note)
-                    } else if session.hasCanvasAttachment, let canvasDoc = canvasDocument {
-                        SpatialCanvasView(
-                            document: canvasDoc,
-                            availableNotes: store.allNoteTitles.map { CanvasNoteItem(id: $0.id, title: $0.title, filePath: "\($0.title).md") },
-                            theme: theme,
-                            onOpenNote: { id in
-                                Task { await store.selectNote(id: id) }
-                            },
-                            onSave: { updated in
-                                canvasDocument = updated
-                                Task { await store.saveCanvasDocument(updated, for: note.id) }
+                    } else if session.hasCanvasAttachment {
+                        if let loaded = loadedCanvas, loaded.noteID == note.id {
+                            let availableNotes = store.allNoteTitles.map {
+                                CanvasNoteItem(id: $0.id, title: $0.title, filePath: "\($0.title).md")
                             }
-                        )
+                            SpatialCanvasView(
+                                document: loaded.document,
+                                availableNotes: availableNotes,
+                                theme: theme,
+                                onOpenNote: { reference in
+                                    openCanvasNoteReference(reference, availableNotes: availableNotes)
+                                },
+                                onSave: { updated in
+                                    guard session.note?.id == note.id else { return }
+                                    loadedCanvas = LoadedCanvasState(noteID: note.id, document: updated)
+                                    Task { await store.saveCanvasDocument(updated, for: note.id) }
+                                }
+                            )
+                            .id(note.id)
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                     } else {
                         if note.isConflict {
                             conflictBanner(for: note)
@@ -158,11 +180,39 @@ struct EditorPaneView: View {
             }
             .background(theme.editorBgColor)
         }
-        .task(id: session.note?.id) {
+        .focusedValue(\.activeEditorSession, session)
+        .task(id: canvasLoadKey) {
             if let note = session.note, session.hasCanvasAttachment {
-                canvasDocument = await store.loadCanvasDocument(for: note.id)
+                let targetID = note.id
+                if loadedCanvas?.noteID != targetID {
+                    loadedCanvas = nil
+                }
+                let doc = await store.loadCanvasDocument(for: targetID)
+                guard !Task.isCancelled, session.note?.id == targetID else { return }
+                loadedCanvas = doc.map { LoadedCanvasState(noteID: targetID, document: $0) }
             } else {
-                canvasDocument = nil
+                loadedCanvas = nil
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: EditorPaneCommand.triggerAddProperty)) { note in
+            guard (note.object as? UUID) == session.id, session.isEditable else { return }
+            addingPropertyBinding.wrappedValue = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: EditorPaneCommand.triggerSketch)) { note in
+            guard (note.object as? UUID) == session.id, session.isEditable else { return }
+            showSketchSheet = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: EditorPaneCommand.triggerAudio)) { note in
+            guard (note.object as? UUID) == session.id, session.isEditable else { return }
+            showAudioSheet = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: EditorPaneCommand.triggerVersionHistory)) { note in
+            guard (note.object as? UUID) == session.id,
+                  let noteID = session.note?.id,
+                  !session.isLazyDraft else { return }
+            Task {
+                versionHistoryRevisions = await store.fetchRevisions(forNoteID: noteID)
+                showVersionHistorySheet = true
             }
         }
         .sheet(isPresented: $showSketchSheet) {
@@ -185,6 +235,24 @@ struct EditorPaneView: View {
                 },
                 onCancel: { showAudioSheet = false }
             )
+        }
+        .sheet(isPresented: $showVersionHistorySheet) {
+            if let note = session.note {
+                VersionHistorySheet(
+                    noteTitle: note.displayTitle,
+                    currentBody: session.currentBody,
+                    revisions: versionHistoryRevisions,
+                    theme: theme,
+                    loadRevisionBody: { revID in
+                        await store.fetchRevisionBody(id: revID)
+                    },
+                    onRestore: { revID in
+                        showVersionHistorySheet = false
+                        Task { await store.restoreRevision(id: revID) }
+                    },
+                    onDismiss: { showVersionHistorySheet = false }
+                )
+            }
         }
         .sheet(isPresented: $showConflictSheet) {
             if let note = session.note {
@@ -214,6 +282,56 @@ struct EditorPaneView: View {
                     },
                     onDismiss: { showConflictSheet = false }
                 )
+            }
+        }
+    }
+
+    private func openCanvasNoteReference(_ reference: String, availableNotes: [CanvasNoteItem]) {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let lastComponent = (trimmed as NSString).lastPathComponent
+        let stem = lastComponent.lowercased().hasSuffix(".md")
+            ? String(lastComponent.dropLast(3))
+            : lastComponent
+
+        let resolvedID: String? = {
+            if let direct = availableNotes.first(where: { $0.id == trimmed }) {
+                return direct.id
+            }
+            if let byPath = availableNotes.first(where: { $0.filePath.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                return byPath.id
+            }
+            if let byTitle = availableNotes.first(where: {
+                $0.title.caseInsensitiveCompare(trimmed) == .orderedSame
+                    || $0.title.caseInsensitiveCompare(stem) == .orderedSame
+            }) {
+                return byTitle.id
+            }
+            return nil
+        }()
+
+        Task {
+            if let resolvedID {
+                if isSplitPane || isDetachedWindow {
+                    await session.loadNote(id: resolvedID)
+                } else {
+                    await store.selectNote(id: resolvedID)
+                }
+                return
+            }
+            if let found = try? await store.engine.reader.fetchNoteByTitleOrAlias(stem) {
+                if isSplitPane || isDetachedWindow {
+                    await session.loadNote(id: found.id)
+                } else {
+                    await store.selectNote(id: found.id)
+                }
+            } else if (try? await store.engine.reader.fetchNote(id: trimmed)) != nil {
+                if isSplitPane || isDetachedWindow {
+                    await session.loadNote(id: trimmed)
+                } else {
+                    await store.selectNote(id: trimmed)
+                }
             }
         }
     }
@@ -496,7 +614,9 @@ struct EditorPaneView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: note.id) {
             failedUnlockCount = 0
-            if store.preferences.touchIDEnabled && BiometricVaultCache.canUseTouchID() {
+            if store.preferences.touchIDEnabled
+                && BiometricVaultCache.canUseTouchID()
+                && store.suppressAutoBiometricNoteID != note.id {
                 await attemptTouchID()
             }
         }

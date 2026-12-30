@@ -15,6 +15,7 @@ import EngramCore
 public enum AudioRecorderError: Error, Sendable {
     case failedToInitialize
     case failedToStart
+    case permissionDenied
 }
 
 /// Wraps `AVAudioRecorder` to record `.m4a` (AAC 44.1 kHz mono) to a temporary URL
@@ -40,17 +41,34 @@ public final class EngramAudioRecorder: NSObject, @unchecked Sendable {
         lock.withLock { _outputURL }
     }
 
+    /// Checks and, if undetermined, requests microphone recording permission on iOS 17+ / macOS 14+.
+    public static func requestMicrophonePermission() async -> Bool {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            return true
+        case .denied:
+            return false
+        case .undetermined:
+            return await AVAudioApplication.requestRecordPermission()
+        @unknown default:
+            return false
+        }
+    }
+
     /// Starts recording AAC 44.1 kHz mono `.m4a` audio to a unique temporary file URL.
     @discardableResult
     public func startRecording() throws -> URL {
         try lock.withLock {
+            if AVAudioApplication.shared.recordPermission == .denied {
+                throw AudioRecorderError.permissionDenied
+            }
             if let existing = recorder, existing.isRecording {
                 existing.stop()
             }
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-            try? session.setActive(true)
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            try session.setActive(true)
             #endif
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("engram-audio-\(UUID().uuidString).m4a")
@@ -81,6 +99,9 @@ public final class EngramAudioRecorder: NSObject, @unchecked Sendable {
             recorder = nil
             return _outputURL
         }
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
         guard let url else { return nil }
         return try? Data(contentsOf: url)
     }
@@ -94,6 +115,9 @@ public final class EngramAudioRecorder: NSObject, @unchecked Sendable {
             _outputURL = nil
             return u
         }
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
         if let url {
             try? FileManager.default.removeItem(at: url)
         }
@@ -246,6 +270,11 @@ private final class InlineAudioPlayerController: NSObject, ObservableObject, AVA
             isPlaying = false
             stopTimer()
         } else {
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
+            #endif
             if player.currentTime >= player.duration {
                 player.currentTime = 0
                 currentTime = 0
@@ -299,7 +328,7 @@ private final class InlineAudioPlayerController: NSObject, ObservableObject, AVA
     }
 }
 
-/// Compact native macOS inline audio player with play/pause, scrubber, elapsed/duration readout,
+/// Compact native inline audio player with play/pause, scrubber, elapsed/duration readout,
 /// and an optional collapsible transcript drawer.
 @MainActor
 public struct InlineAudioCardView: View {
@@ -307,9 +336,10 @@ public struct InlineAudioCardView: View {
     public let filename: String
     public let transcript: String?
     public let theme: EngramTheme
+    public let onToggleTranscript: (@MainActor (Bool) -> Void)?
 
     @StateObject private var controller = InlineAudioPlayerController()
-    @State private var showTranscript = false
+    @State private var showTranscript: Bool
     @State private var isScrubbing = false
     @State private var scrubTime: TimeInterval = 0
 
@@ -317,16 +347,21 @@ public struct InlineAudioCardView: View {
         url: URL,
         filename: String,
         transcript: String? = nil,
-        theme: EngramTheme = .graphite
+        theme: EngramTheme = .graphite,
+        initialShowTranscript: Bool = false,
+        onToggleTranscript: (@MainActor (Bool) -> Void)? = nil
     ) {
         self.url = url
         self.filename = filename
         self.transcript = transcript
         self.theme = theme
+        self.onToggleTranscript = onToggleTranscript
+        _showTranscript = State(initialValue: initialShowTranscript)
     }
 
     public var body: some View {
         let accent = Color(engramHex: theme.palette.accent)
+        let accentInk = Self.contrastingInkColor(forHex: theme.palette.accent)
         let textCol = Color(engramHex: theme.palette.text)
         let dimCol = Color(engramHex: theme.palette.dimText)
         let bgCol = Color(engramHex: theme.palette.codeBg)
@@ -339,7 +374,7 @@ public struct InlineAudioCardView: View {
                 } label: {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(controller.isLoaded ? accentInk : textCol.opacity(0.6))
                         .frame(width: 28, height: 28)
                         .background(Circle().fill(controller.isLoaded ? accent : dimCol.opacity(0.4)))
                 }
@@ -385,10 +420,13 @@ public struct InlineAudioCardView: View {
                 if let transcript, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
                         showTranscript.toggle()
+                        onToggleTranscript?(showTranscript)
                     } label: {
                         Image(systemName: showTranscript ? "text.bubble.fill" : "text.bubble")
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 13))
                             .foregroundStyle(showTranscript ? accent : dimCol)
+                            .frame(minWidth: 28, minHeight: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(showTranscript ? "Hide Transcript" : "Show Transcript")
@@ -404,6 +442,7 @@ public struct InlineAudioCardView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(dimCol)
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -414,6 +453,12 @@ public struct InlineAudioCardView: View {
         .onAppear { controller.load(url: url) }
         .onChange(of: url) { _, newURL in controller.load(url: newURL) }
         .onDisappear { controller.stop() }
+    }
+
+    private static func contrastingInkColor(forHex hex: String) -> Color {
+        let (r, g, b, _) = SketchDocument.parseHexRGBA(hex)
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        return luminance > 0.62 ? Color(red: 0.1, green: 0.1, blue: 0.1) : Color.white
     }
 
     private func formatDuration(_ seconds: TimeInterval) -> String {
@@ -439,6 +484,7 @@ public struct AudioRecorderSheet: View {
     @State private var recorder = EngramAudioRecorder()
     @State private var elapsed: TimeInterval = 0
     @State private var levels: [CGFloat] = Array(repeating: 0.08, count: 24)
+    @State private var isRecordingActive = false
     @State private var isFinalizing = false
     @State private var errorMessage: String? = nil
     @State private var sampleTask: Task<Void, Never>? = nil
@@ -464,7 +510,7 @@ public struct AudioRecorderSheet: View {
         VStack(spacing: 16) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(errorMessage == nil ? danger : dimCol)
+                    .fill(isRecordingActive && errorMessage == nil ? danger : dimCol)
                     .frame(width: 8, height: 8)
                 Text(formatClock(elapsed))
                     .font(.system(size: 18, weight: .medium).monospacedDigit())
@@ -473,8 +519,15 @@ public struct AudioRecorderSheet: View {
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(danger)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !isRecordingActive {
+                Text("Requesting microphone access…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(dimCol)
+                    .frame(height: 36)
             } else {
                 HStack(alignment: .center, spacing: 3) {
                     ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
@@ -498,13 +551,21 @@ public struct AudioRecorderSheet: View {
                     finishRecording()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isFinalizing || errorMessage != nil)
+                .disabled(isFinalizing || !isRecordingActive || errorMessage != nil)
                 .keyboardShortcut(.defaultAction)
             }
         }
+        #if os(iOS)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(bgCol.ignoresSafeArea())
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+        #else
         .padding(20)
         .frame(width: 280)
         .background(bgCol)
+        #endif
         .onAppear { startRecording() }
         .onDisappear {
             sampleTask?.cancel()
@@ -515,19 +576,39 @@ public struct AudioRecorderSheet: View {
     }
 
     private func startRecording() {
-        do {
-            _ = try recorder.startRecording()
-            sampleTask = Task { @MainActor in
-                while !Task.isCancelled && recorder.isRecording {
-                    elapsed = recorder.currentTime
-                    let level = max(0.08, recorder.sampleMeterLevel())
-                    levels.removeFirst()
-                    levels.append(level)
-                    try? await Task.sleep(for: .milliseconds(75))
-                }
+        sampleTask?.cancel()
+        errorMessage = nil
+        isRecordingActive = false
+        elapsed = 0
+
+        sampleTask = Task { @MainActor in
+            let granted = await EngramAudioRecorder.requestMicrophonePermission()
+            guard !Task.isCancelled else { return }
+            guard granted else {
+                errorMessage = "Microphone access is required to record audio. Enable it in Settings."
+                return
             }
-        } catch {
-            errorMessage = "Microphone unavailable."
+
+            do {
+                _ = try recorder.startRecording()
+                isRecordingActive = true
+            } catch AudioRecorderError.permissionDenied {
+                isRecordingActive = false
+                errorMessage = "Microphone access is required to record audio. Enable it in Settings."
+                return
+            } catch {
+                isRecordingActive = false
+                errorMessage = "Microphone unavailable."
+                return
+            }
+
+            while !Task.isCancelled && recorder.isRecording {
+                elapsed = recorder.currentTime
+                let level = max(0.08, recorder.sampleMeterLevel())
+                levels.removeFirst()
+                levels.append(level)
+                try? await Task.sleep(for: .milliseconds(75))
+            }
         }
     }
 
@@ -800,89 +881,70 @@ public struct SketchCanvasSheet: View {
         let hairline = Color(engramHex: theme.palette.hairline)
         let accent = Color(engramHex: theme.palette.accent)
         let bgCol = Color(engramHex: theme.palette.codeBg)
+        let editorBg = Color(engramHex: theme.palette.editorBg)
 
+        #if os(iOS)
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    drawingToolsRow(accent: accent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                }
+                .background(bgCol)
+
+                Divider().overlay(hairline)
+
+                GeometryReader { geo in
+                    let logicalW = max(1, document.canvasWidth)
+                    let logicalH = max(1, document.canvasHeight)
+                    let availW = max(1, geo.size.width - 24)
+                    let availH = max(1, geo.size.height - 24)
+                    let scale = min(availW / logicalW, availH / logicalH)
+                    let fittedW = logicalW * scale
+                    let fittedH = logicalH * scale
+
+                    ZStack {
+                        editorBg
+                        drawingSurface(
+                            logicalWidth: logicalW,
+                            logicalHeight: logicalH,
+                            fittedWidth: fittedW,
+                            fittedHeight: fittedH,
+                            scale: scale
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(hairline, lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(theme.isDark ? 0.25 : 0.08), radius: 6, y: 2)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(editorBg)
+            .navigationTitle("Sketch")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let png = document.renderPNG(scale: 2.0, backgroundColorHex: "#FFFFFF")
+                        onSave(document, png)
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .interactiveDismissDisabled()
+        #else
         VStack(spacing: 0) {
             // Clean single-row drawing toolbar
             HStack(spacing: 12) {
-                HStack(spacing: 4) {
-                    ForEach(SketchTool.allCases, id: \.self) { tool in
-                        Button {
-                            activeTool = tool
-                        } label: {
-                            Image(systemName: tool.symbolName)
-                                .font(.system(size: 13))
-                                .frame(width: 26, height: 24)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5)
-                                        .fill(activeTool == tool ? accent.opacity(0.16) : Color.clear)
-                                )
-                                .foregroundStyle(activeTool == tool ? accent : Color.primary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(tool.label)
-                    }
-                }
-
-                Divider().frame(height: 16)
-
-                HStack(spacing: 6) {
-                    ForEach(Self.mutedInkSwatches, id: \.self) { hex in
-                        Button {
-                            selectedColorHex = hex
-                            if activeTool == .eraser { activeTool = .pen }
-                        } label: {
-                            Circle()
-                                .fill(Color(engramHex: hex))
-                                .frame(width: 15, height: 15)
-                                .overlay(
-                                    Circle()
-                                        .stroke(selectedColorHex == hex ? accent : Color.clear, lineWidth: 2)
-                                        .padding(-2.5)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Divider().frame(height: 16)
-
-                HStack(spacing: 6) {
-                    ForEach(Self.strokeWeights, id: \.self) { weight in
-                        Button {
-                            selectedWeight = weight
-                        } label: {
-                            Circle()
-                                .fill(selectedWeight == weight ? accent : Color.secondary)
-                                .frame(width: max(5, weight * 1.4), height: max(5, weight * 1.4))
-                                .frame(width: 18, height: 18)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Divider().frame(height: 16)
-
-                Button {
-                    if !document.strokes.isEmpty {
-                        document.strokes.removeLast()
-                    }
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 12.5))
-                }
-                .buttonStyle(.plain)
-                .disabled(document.strokes.isEmpty)
-                .help("Undo")
-
-                Button {
-                    document.strokes.removeAll()
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 12.5))
-                }
-                .buttonStyle(.plain)
-                .disabled(document.strokes.isEmpty)
-                .help("Clear")
+                drawingToolsRow(accent: accent)
 
                 Spacer()
 
@@ -903,49 +965,184 @@ public struct SketchCanvasSheet: View {
             Divider().overlay(hairline)
 
             // Freehand drawing surface
-            Canvas { ctx, _ in
-                for stroke in document.strokes {
-                    drawStroke(stroke, in: &ctx)
-                }
-                if let currentStroke {
-                    drawStroke(currentStroke, in: &ctx)
-                }
-            }
-            .frame(width: document.canvasWidth, height: document.canvasHeight)
-            .background(Color.white)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                    .onChanged { value in
-                        let pt = CGPoint(
-                            x: max(0, min(document.canvasWidth, value.location.x)),
-                            y: max(0, min(document.canvasHeight, value.location.y))
-                        )
-                        if activeTool == .eraser {
-                            eraseStrokes(near: pt, radius: max(12, selectedWeight * 2.5))
-                        } else if var active = currentStroke {
-                            if let last = active.points.last, hypot(last.x - pt.x, last.y - pt.y) >= 1.2 {
-                                active.points.append(pt)
-                                currentStroke = active
-                            }
-                        } else {
-                            currentStroke = SketchStroke(
-                                points: [pt],
-                                colorHex: selectedColorHex,
-                                width: selectedWeight,
-                                isHighlighter: activeTool == .highlighter
-                            )
-                        }
-                    }
-                    .onEnded { _ in
-                        if let finished = currentStroke, !finished.points.isEmpty {
-                            document.strokes.append(finished)
-                        }
-                        currentStroke = nil
-                    }
+            drawingSurface(
+                logicalWidth: max(1, document.canvasWidth),
+                logicalHeight: max(1, document.canvasHeight),
+                fittedWidth: max(1, document.canvasWidth),
+                fittedHeight: max(1, document.canvasHeight),
+                scale: 1.0
             )
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
+        .interactiveDismissDisabled()
+        #endif
+    }
+
+    @ViewBuilder
+    private func drawingToolsRow(accent: Color) -> some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                ForEach(SketchTool.allCases, id: \.self) { tool in
+                    Button {
+                        activeTool = tool
+                    } label: {
+                        Image(systemName: tool.symbolName)
+                            .font(.system(size: 13))
+                            #if os(iOS)
+                            .frame(width: 34, height: 32)
+                            #else
+                            .frame(width: 26, height: 24)
+                            #endif
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(activeTool == tool ? accent.opacity(0.16) : Color.clear)
+                            )
+                            .foregroundStyle(activeTool == tool ? accent : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(tool.label)
+                    .accessibilityLabel(tool.label)
+                }
+            }
+
+            Divider().frame(height: 16)
+
+            HStack(spacing: 8) {
+                ForEach(Self.mutedInkSwatches, id: \.self) { hex in
+                    Button {
+                        selectedColorHex = hex
+                        if activeTool == .eraser { activeTool = .pen }
+                    } label: {
+                        Circle()
+                            .fill(Color(engramHex: hex))
+                            #if os(iOS)
+                            .frame(width: 20, height: 20)
+                            #else
+                            .frame(width: 15, height: 15)
+                            #endif
+                            .overlay(
+                                Circle()
+                                    .stroke(selectedColorHex == hex ? accent : Color.clear, lineWidth: 2)
+                                    .padding(-2.5)
+                            )
+                            #if os(iOS)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                            #endif
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider().frame(height: 16)
+
+            HStack(spacing: 6) {
+                ForEach(Self.strokeWeights, id: \.self) { weight in
+                    Button {
+                        selectedWeight = weight
+                    } label: {
+                        Circle()
+                            .fill(selectedWeight == weight ? accent : Color.secondary)
+                            .frame(width: max(5, weight * 1.4), height: max(5, weight * 1.4))
+                            #if os(iOS)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                            #else
+                            .frame(width: 18, height: 18)
+                            #endif
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider().frame(height: 16)
+
+            Button {
+                if !document.strokes.isEmpty {
+                    document.strokes.removeLast()
+                }
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 13))
+                    #if os(iOS)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .disabled(document.strokes.isEmpty)
+            .help("Undo")
+            .accessibilityLabel("Undo")
+
+            Button {
+                document.strokes.removeAll()
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 13))
+                    #if os(iOS)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .disabled(document.strokes.isEmpty)
+            .help("Clear")
+            .accessibilityLabel("Clear")
+        }
+    }
+
+    private func drawingSurface(
+        logicalWidth: CGFloat,
+        logicalHeight: CGFloat,
+        fittedWidth: CGFloat,
+        fittedHeight: CGFloat,
+        scale: CGFloat
+    ) -> some View {
+        Canvas { ctx, size in
+            let scaleX = size.width / logicalWidth
+            let scaleY = size.height / logicalHeight
+            ctx.scaleBy(x: scaleX, y: scaleY)
+            for stroke in document.strokes {
+                drawStroke(stroke, in: &ctx)
+            }
+            if let currentStroke {
+                drawStroke(currentStroke, in: &ctx)
+            }
+        }
+        .frame(width: fittedWidth, height: fittedHeight)
+        .background(Color.white)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    let invScale = scale > 0 ? (1.0 / scale) : 1.0
+                    let pt = CGPoint(
+                        x: max(0, min(logicalWidth, value.location.x * invScale)),
+                        y: max(0, min(logicalHeight, value.location.y * invScale))
+                    )
+                    if activeTool == .eraser {
+                        eraseStrokes(near: pt, radius: max(12, selectedWeight * 2.5))
+                    } else if var active = currentStroke {
+                        if let last = active.points.last, hypot(last.x - pt.x, last.y - pt.y) >= 1.2 {
+                            active.points.append(pt)
+                            currentStroke = active
+                        }
+                    } else {
+                        currentStroke = SketchStroke(
+                            points: [pt],
+                            colorHex: selectedColorHex,
+                            width: selectedWeight,
+                            isHighlighter: activeTool == .highlighter
+                        )
+                    }
+                }
+                .onEnded { _ in
+                    if let finished = currentStroke, !finished.points.isEmpty {
+                        document.strokes.append(finished)
+                    }
+                    currentStroke = nil
+                }
+        )
     }
 
     private func drawStroke(_ stroke: SketchStroke, in ctx: inout GraphicsContext) {
@@ -1032,7 +1229,12 @@ public struct InlineSketchCardView: View {
             .frame(maxWidth: .infinity)
             .background(Color.white)
 
-            if isHovering {
+            #if os(iOS)
+            let showEditButton = true
+            #else
+            let showEditButton = isHovering
+            #endif
+            if showEditButton {
                 Button("Edit") {
                     isEditing = true
                 }
@@ -1068,6 +1270,8 @@ public struct InlineSketchCardView: View {
                     isEditing = false
                 }
             )
+            .preferredColorScheme(theme.isDark ? .dark : .light)
+            .tint(Color(engramHex: theme.palette.accent))
         }
     }
 }

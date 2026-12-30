@@ -102,27 +102,49 @@ struct EngramIOSApp: App {
                 Task { await handleIncomingURL(url) }
             }
             .onContinueUserActivity(EngramHandoff.viewNoteActivityType) { activity in
-                Task { await EngramHandoff.handleUserActivity(activity, store: store) }
+                Task { @MainActor in
+                    if await EngramHandoff.handleUserActivity(activity, store: store) {
+                        store.requestPresentEditor()
+                    }
+                }
             }
             .onContinueUserActivity(EngramHandoff.viewTagActivityType) { activity in
-                Task { await EngramHandoff.handleUserActivity(activity, store: store) }
+                Task { @MainActor in
+                    if await EngramHandoff.handleUserActivity(activity, store: store) {
+                        store.requestDismissEditor()
+                    }
+                }
             }
             .onContinueUserActivity(EngramHandoff.newNoteActivityType) { activity in
-                Task { await EngramHandoff.handleUserActivity(activity, store: store) }
+                Task { @MainActor in
+                    if await EngramHandoff.handleUserActivity(activity, store: store) {
+                        store.requestPresentEditor()
+                    }
+                }
             }
             .onContinueUserActivity(EngramHandoff.searchActivityType) { activity in
-                Task { await EngramHandoff.handleUserActivity(activity, store: store) }
+                Task { @MainActor in
+                    if await EngramHandoff.handleUserActivity(activity, store: store) {
+                        store.requestDismissEditor()
+                    }
+                }
             }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Note") {
-                    Task { await store.createNewNote() }
+                    Task { @MainActor in
+                        await store.createNewNote()
+                        store.requestPresentEditor()
+                    }
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
                 Button("Daily Note") {
-                    Task { await store.openDailyNote() }
+                    Task { @MainActor in
+                        await store.openDailyNote()
+                        store.requestPresentEditor()
+                    }
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
 
@@ -191,23 +213,34 @@ struct EngramIOSApp: App {
         guard let request = EngramURLAction.parseRequest(url) else { return }
         switch request.action {
         case let .openNote(id, title, heading):
+            var opened = false
             if let id {
                 await store.selectNote(id: id)
+                opened = store.activeNote?.id == id
             } else if let title, let found = try? await store.engine.reader.fetchNoteByTitleOrAlias(title) {
                 await store.selectNote(id: found.id)
+                opened = store.activeNote?.id == found.id
             }
             if let heading { store.jumpToHeading(named: heading) }
+            if opened {
+                store.requestPresentEditor()
+            }
         case let .openTag(name):
             await store.selectSection(.tag(name))
+            store.requestDismissEditor()
         case let .showSection(sec):
             await store.selectSection(sec)
+            store.requestDismissEditor()
         case let .search(term, tag):
             let q = [tag.map { "#\($0)" }, term].compactMap { $0 }.joined(separator: " ")
             store.updateSearch(q)
+            store.requestDismissEditor()
         case let .openWorkspace(name):
             await store.enterWorkspace(name)
+            store.requestDismissEditor()
         case .closeWorkspace:
             await store.exitWorkspace()
+            store.requestDismissEditor()
         case let .create(title, text, tags, pin):
             var body = text ?? ""
             if let title, !title.isEmpty, !body.hasPrefix("# ") { body = "# \(title)\n\n" + body }
@@ -217,6 +250,7 @@ struct EngramIOSApp: App {
             if let created = try? await store.engine.createNote(body: body, pinned: pin) {
                 await store.refreshAll()
                 await store.selectNote(id: created.id)
+                store.requestPresentEditor()
             }
         default:
             break

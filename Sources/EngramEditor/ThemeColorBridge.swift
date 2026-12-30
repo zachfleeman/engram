@@ -9,6 +9,7 @@ public typealias PlatformImage = NSImage
 public typealias PlatformView = NSView
 #else
 import UIKit
+import QuickLook
 public typealias PlatformColor = UIColor
 public typealias PlatformFont = UIFont
 public typealias PlatformImage = UIImage
@@ -51,6 +52,28 @@ public extension PlatformColor {
         return UIColor(red: r, green: g, blue: b, alpha: a)
         #endif
     }
+
+    /// Returns `"#1A1A1A"` when perceptual luminance of `hex` exceeds `0.62`, else `"#FFFFFF"`,
+    /// ensuring foreground icons/checkmarks remain legible over pale accent colors like Nord or Ayu Mirage.
+    static func contrastingInkHex(forBackgroundHex hex: String) -> String {
+        var cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("#") { cleaned.removeFirst() }
+        var value: UInt64 = 0
+        guard Scanner(string: cleaned).scanHexInt64(&value), cleaned.count == 6 || cleaned.count == 8 else {
+            return "#FFFFFF"
+        }
+        let shift = cleaned.count == 8 ? 8 : 0
+        let r = Double((value >> (16 + shift)) & 0xFF) / 255.0
+        let g = Double((value >> (8 + shift)) & 0xFF) / 255.0
+        let b = Double((value >> shift) & 0xFF) / 255.0
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        return luminance > 0.62 ? "#1A1A1A" : "#FFFFFF"
+    }
+
+    /// Convenience platform color matching `contrastingInkHex(forBackgroundHex:)`.
+    static func contrastingInk(forBackgroundHex hex: String) -> PlatformColor {
+        fromHex(contrastingInkHex(forBackgroundHex: hex))
+    }
 }
 
 public extension Color {
@@ -83,10 +106,73 @@ public enum PlatformURLOpener {
         #if os(macOS)
         NSWorkspace.shared.open(url)
         #else
-        UIApplication.shared.open(url)
+        if url.isFileURL {
+            IOSQuickLookPresenter.shared.preview(url: url)
+        } else {
+            UIApplication.shared.open(url)
+        }
         #endif
     }
 }
+
+#if os(iOS)
+@MainActor
+private final class IOSQuickLookPresenter: NSObject, QLPreviewControllerDataSource, @preconcurrency QLPreviewControllerDelegate {
+    static let shared = IOSQuickLookPresenter()
+    private var previewURL: URL?
+    private weak var activeController: QLPreviewController?
+
+    func preview(url: URL) {
+        guard let presenter = Self.topMostViewController() else { return }
+        self.previewURL = url
+        if let existing = presenter as? QLPreviewController {
+            existing.dataSource = self
+            existing.delegate = self
+            existing.reloadData()
+            activeController = existing
+            return
+        }
+        let controller = QLPreviewController()
+        controller.dataSource = self
+        controller.delegate = self
+        controller.currentPreviewItemIndex = 0
+        activeController = controller
+        presenter.present(controller, animated: true)
+    }
+
+    private static func topMostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .sorted { lhs, rhs in
+                (lhs.activationState == .foregroundActive ? 0 : 1) < (rhs.activationState == .foregroundActive ? 0 : 1)
+            }
+        let root = scenes
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?.rootViewController
+            ?? scenes.first?.windows.first?.rootViewController
+        guard var top = root else { return nil }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
+    }
+
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+        previewURL == nil ? 0 : 1
+    }
+
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+        (previewURL ?? URL(fileURLWithPath: "/")) as NSURL
+    }
+
+    func previewControllerDidDismiss(_ controller: QLPreviewController) {
+        if activeController === controller {
+            previewURL = nil
+            activeController = nil
+        }
+    }
+}
+#endif
 
 public enum PlatformPasteboard {
     @MainActor

@@ -39,6 +39,8 @@
 	<string>$(ENGRAM_CLOUDKIT_ENTITLED)</string>
 	<key>EngramCloudKitEnvironment</key>
 	<string>$(ENGRAM_CLOUDKIT_ENVIRONMENT)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSFaceIDUsageDescription</key>
@@ -72,7 +74,7 @@
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<true/>
+		<false/>
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>

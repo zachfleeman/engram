@@ -56,7 +56,25 @@ public extension EngramTheme {
     var dimTextColor: Color { Color(hex: palette.dimText) }
     var headingColor: Color { Color(hex: palette.heading) }
     var accentColor: Color { Color(hex: palette.accent) }
+    /// High-contrast foreground color (`#1A1A1A` or `#FFFFFF`) for glyphs/text placed over `accentColor`.
+    var onAccentColor: Color { Color(hex: Self.contrastingInkHex(forBackgroundHex: palette.accent)) }
     var linkColor: Color { Color(hex: palette.link) }
+
+    /// Returns `"#1A1A1A"` for light/pale hex backgrounds (perceptual luminance > 0.62) and `"#FFFFFF"` otherwise.
+    static func contrastingInkHex(forBackgroundHex hex: String) -> String {
+        var cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("#") { cleaned.removeFirst() }
+        var value: UInt64 = 0
+        guard Scanner(string: cleaned).scanHexInt64(&value), cleaned.count == 6 || cleaned.count == 8 else {
+            return "#FFFFFF"
+        }
+        let shift = cleaned.count == 8 ? 8 : 0
+        let r = Double((value >> (16 + shift)) & 0xFF) / 255.0
+        let g = Double((value >> (8 + shift)) & 0xFF) / 255.0
+        let b = Double((value >> shift) & 0xFF) / 255.0
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        return luminance > 0.62 ? "#1A1A1A" : "#FFFFFF"
+    }
     var codeBgColor: Color { Color(hex: palette.codeBg) }
     var tagBgColor: Color { Color(hex: palette.tagBg) }
     var tagFgColor: Color { Color(hex: palette.tagFg) }

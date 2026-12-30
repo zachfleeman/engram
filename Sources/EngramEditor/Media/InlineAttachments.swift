@@ -3,6 +3,7 @@ import AppKit
 import QuickLookUI
 #else
 import UIKit
+import QuickLook
 #endif
 import SwiftUI
 import PDFKit
@@ -37,6 +38,7 @@ public final class EngramBlockAttachment: NSTextAttachment {
     public var onRemoveAttachment: (@MainActor @Sendable () -> Void)?
     public var onOpenEmbed: (@MainActor @Sendable (String, String?) -> Void)?
     public var onCommitSketchUpdate: (@MainActor @Sendable (String, SketchDocument) -> Void)?
+    internal var isAudioTranscriptExpanded: Bool = false
 
     public init(blockID: String, payload: InlineAttachmentPayload, theme: EngramTheme) {
         self.blockID = blockID
@@ -95,10 +97,190 @@ private final class HostingControllerRetainer: @unchecked Sendable {
 }
 #endif
 
+/// Thread-safe bridge coordinating dynamic TextKit 2 attachment heights and layout invalidation
+/// across SwiftUI hosted views (audio transcript expand/collapse, multi-line wrapped tables, PDF collapse).
+private final class AttachmentLayoutCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    weak var textLayoutManager: NSTextLayoutManager?
+    weak var hostedView: PlatformView?
+    weak var blockAttachment: EngramBlockAttachment?
+    let location: any NSTextLocation
+
+    private var audioTranscriptExpanded: Bool
+    private var audioCachedWidth: CGFloat = 0
+    private var audioCachedExpanded: Bool = false
+    private var audioMeasuredHeight: CGFloat? = nil
+
+    private var tableCachedWidth: CGFloat = 0
+    private var tableCachedModel: TableOperations.TableModel? = nil
+    private var tableCachedThemeID: String = ""
+    private var tableMeasuredHeight: CGFloat? = nil
+
+    private var pdfCollapsed: Bool = false
+
+    init(
+        textLayoutManager: NSTextLayoutManager?,
+        blockAttachment: EngramBlockAttachment?,
+        location: any NSTextLocation
+    ) {
+        self.textLayoutManager = textLayoutManager
+        self.blockAttachment = blockAttachment
+        self.location = location
+        self.audioTranscriptExpanded = blockAttachment?.isAudioTranscriptExpanded ?? false
+    }
+
+    var isAudioExpanded: Bool {
+        lock.withLock { audioTranscriptExpanded }
+    }
+
+    func setAudioExpanded(_ expanded: Bool) -> Bool {
+        let changed: Bool = lock.withLock {
+            let diff = audioTranscriptExpanded != expanded
+            audioTranscriptExpanded = expanded
+            if diff {
+                audioMeasuredHeight = nil
+            }
+            return diff
+        }
+        blockAttachment?.isAudioTranscriptExpanded = expanded
+        return changed
+    }
+
+    func readAudioHeight(width: CGFloat, expanded: Bool) -> CGFloat? {
+        lock.withLock {
+            guard let h = audioMeasuredHeight,
+                  abs(audioCachedWidth - width) < 1.0,
+                  audioCachedExpanded == expanded else {
+                return nil
+            }
+            return h
+        }
+    }
+
+    func storeAudioHeight(_ height: CGFloat, width: CGFloat, expanded: Bool) {
+        lock.withLock {
+            audioMeasuredHeight = height
+            audioCachedWidth = width
+            audioCachedExpanded = expanded
+        }
+    }
+
+    func updateLiveAudioSize(_ size: CGSize) -> Bool {
+        lock.withLock {
+            let heightChanged = audioMeasuredHeight == nil
+                || abs((audioMeasuredHeight ?? 0) - size.height) >= 1.5
+                || audioCachedExpanded != audioTranscriptExpanded
+            if heightChanged {
+                audioMeasuredHeight = size.height
+                if audioCachedWidth <= 0 {
+                    audioCachedWidth = size.width
+                }
+                audioCachedExpanded = audioTranscriptExpanded
+            }
+            return heightChanged
+        }
+    }
+
+    func readTableHeight(width: CGFloat, model: TableOperations.TableModel, themeID: String) -> CGFloat? {
+        lock.withLock {
+            guard let h = tableMeasuredHeight,
+                  abs(tableCachedWidth - width) < 1.0,
+                  tableCachedModel == model,
+                  tableCachedThemeID == themeID else {
+                return nil
+            }
+            return h
+        }
+    }
+
+    func storeTableHeight(_ height: CGFloat, width: CGFloat, model: TableOperations.TableModel, themeID: String) {
+        lock.withLock {
+            tableMeasuredHeight = height
+            tableCachedWidth = width
+            tableCachedModel = model
+            tableCachedThemeID = themeID
+        }
+    }
+
+    func updateLiveTableSize(_ size: CGSize, model: TableOperations.TableModel, themeID: String) -> Bool {
+        lock.withLock {
+            let heightChanged = tableMeasuredHeight == nil
+                || abs((tableMeasuredHeight ?? 0) - size.height) >= 1.5
+            if heightChanged {
+                tableMeasuredHeight = size.height
+                if tableCachedWidth <= 0 {
+                    tableCachedWidth = size.width
+                }
+                tableCachedModel = model
+                tableCachedThemeID = themeID
+            }
+            return heightChanged
+        }
+    }
+
+    var isPDFCollapsed: Bool {
+        lock.withLock { pdfCollapsed }
+    }
+
+    func setPDFCollapsed(_ collapsed: Bool) -> Bool {
+        lock.withLock {
+            let diff = pdfCollapsed != collapsed
+            pdfCollapsed = collapsed
+            return diff
+        }
+    }
+
+    @MainActor
+    func invalidateLayout() {
+        guard let tlm = textLayoutManager,
+              let tcm = tlm.textContentManager else { return }
+        let startLoc = location
+        let endLoc = tcm.location(startLoc, offsetBy: 1) ?? startLoc
+        if let range = NSTextRange(location: startLoc, end: endLoc) {
+            tlm.invalidateLayout(for: range)
+        } else {
+            tlm.invalidateLayout(for: tcm.documentRange)
+        }
+        #if os(macOS)
+        hostedView?.superview?.needsLayout = true
+        #else
+        hostedView?.superview?.setNeedsLayout()
+        #endif
+    }
+
+    @MainActor
+    static func measureHostedHeight<V: View>(_ content: V, width: CGFloat, theme: EngramTheme) -> CGFloat {
+        let wrapped = AnyView(
+            content
+                .frame(width: width, alignment: .topLeading)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Color(engramHex: theme.palette.text))
+                .environment(\.colorScheme, theme.isDark ? .dark : .light)
+        )
+        #if os(iOS)
+        let hc = UIHostingController(rootView: wrapped)
+        hc.overrideUserInterfaceStyle = theme.isDark ? .dark : .light
+        let size = hc.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+        return size.height
+        #else
+        let hv = NSHostingView(rootView: wrapped)
+        hv.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        hv.translatesAutoresizingMaskIntoConstraints = false
+        let widthConstraint = hv.widthAnchor.constraint(equalToConstant: width)
+        widthConstraint.isActive = true
+        hv.layoutSubtreeIfNeeded()
+        let size = hv.fittingSize
+        widthConstraint.isActive = false
+        return size.height
+        #endif
+    }
+}
+
 public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
     #if os(iOS)
     private let hostingRetainer = HostingControllerRetainer()
     #endif
+    private let layoutCoordinator: AttachmentLayoutCoordinator
 
     public override init(
         textAttachment: NSTextAttachment,
@@ -106,6 +288,11 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
         textLayoutManager: NSTextLayoutManager?,
         location: any NSTextLocation
     ) {
+        self.layoutCoordinator = AttachmentLayoutCoordinator(
+            textLayoutManager: textLayoutManager,
+            blockAttachment: textAttachment as? EngramBlockAttachment,
+            location: location
+        )
         super.init(
             textAttachment: textAttachment,
             parentView: parentView,
@@ -127,6 +314,7 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
         let onCommitTable = block.onCommitTableMarkdown
         let onOpenEmbed = block.onOpenEmbed
         let onCommitSketchUpdate = block.onCommitSketchUpdate
+        let coordinator = self.layoutCoordinator
         #if os(iOS)
         let hostingRetainer = self.hostingRetainer
         #endif
@@ -144,12 +332,14 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
                 hv.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
                 hv.wantsLayer = true
                 hv.layer?.backgroundColor = NSColor.clear.cgColor
+                coordinator.hostedView = hv
                 return hv
                 #else
                 let hc = UIHostingController(rootView: wrapped)
                 hc.overrideUserInterfaceStyle = theme.isDark ? .dark : .light
                 hc.view.backgroundColor = .clear
                 hostingRetainer.controller = hc
+                coordinator.hostedView = hc.view
                 return hc.view
                 #endif
             }
@@ -157,7 +347,7 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
             switch payload {
             case let .image(url, filename, caption, preferredWidth, boxes):
                 #if os(macOS)
-                return ResizableInlineImageView(
+                let iv = ResizableInlineImageView(
                     url: url,
                     filename: filename,
                     caption: caption,
@@ -168,6 +358,8 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
                     onQuickLook: onQuickLook,
                     onRemove: onRemove
                 )
+                coordinator.hostedView = iv
+                return iv
                 #else
                 return host(InlineIOSImageCardView(
                     url: url,
@@ -184,22 +376,56 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
                     url: url,
                     filename: filename,
                     theme: theme,
-                    onQuickLook: { onQuickLook?(url) }
+                    onQuickLook: {
+                        if let onQuickLook {
+                            onQuickLook(url)
+                        } else {
+                            #if os(iOS)
+                            EngramIOSQuickLookCoordinator.shared.preview(url: url)
+                            #else
+                            EngramQuickLookCoordinator.shared.preview(url: url)
+                            #endif
+                        }
+                    },
+                    onRemove: onRemove,
+                    onTogglePreview: { isExpanded in
+                        if coordinator.setPDFCollapsed(!isExpanded) {
+                            coordinator.invalidateLayout()
+                        }
+                    }
                 ))
 
             case let .video(url, filename):
                 return host(InlineVideoCardView(url: url, filename: filename, theme: theme))
 
             case let .audio(url, filename, transcript):
-                return host(VStack(spacing: 0) {
+                return host(
                     InlineAudioCardView(
                         url: url,
                         filename: filename,
                         transcript: transcript,
-                        theme: theme
+                        theme: theme,
+                        initialShowTranscript: coordinator.isAudioExpanded,
+                        onToggleTranscript: { expanded in
+                            if coordinator.setAudioExpanded(expanded) {
+                                coordinator.invalidateLayout()
+                            }
+                        }
                     )
-                    Spacer(minLength: 0)
-                })
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGSize.self) { proxy in
+                        proxy.size
+                    } action: { newSize in
+                        guard newSize.width.isFinite, newSize.height.isFinite,
+                              newSize.width > 20, newSize.height > 20, newSize.height < 10_000 else { return }
+                        if coordinator.updateLiveAudioSize(newSize) {
+                            Task { @MainActor in
+                                coordinator.invalidateLayout()
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                )
 
             case let .sketch(_, filename, document):
                 return host(InlineSketchCardView(
@@ -228,17 +454,43 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
                     filename: filename,
                     size: size,
                     theme: theme,
-                    onQuickLook: { onQuickLook?(url) }
+                    onQuickLook: {
+                        if let onQuickLook {
+                            onQuickLook(url)
+                        } else {
+                            #if os(iOS)
+                            EngramIOSQuickLookCoordinator.shared.preview(url: url)
+                            #else
+                            EngramQuickLookCoordinator.shared.preview(url: url)
+                            #endif
+                        }
+                    },
+                    onRemove: onRemove
                 ))
 
             case let .table(model, range):
-                return host(InlineGridTableView(
-                    initialModel: model,
-                    theme: theme,
-                    onCommit: { newMarkdown in
-                        onCommitTable?(newMarkdown, range)
+                return host(
+                    InlineGridTableView(
+                        initialModel: model,
+                        theme: theme,
+                        onCommit: { newMarkdown in
+                            onCommitTable?(newMarkdown, range)
+                        }
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGSize.self) { proxy in
+                        proxy.size
+                    } action: { newSize in
+                        guard newSize.width.isFinite, newSize.height.isFinite,
+                              newSize.width > 20, newSize.height > 20, newSize.height < 10_000 else { return }
+                        if coordinator.updateLiveTableSize(newSize, model: model, themeID: theme.id) {
+                            Task { @MainActor in
+                                coordinator.invalidateLayout()
+                            }
+                        }
                     }
-                ))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                )
 
             case let .linkPreview(url):
                 return host(InlineLinkPreviewCardView(url: url, theme: theme))
@@ -260,6 +512,14 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
         position: CGPoint
     ) -> CGRect {
         let maxW = max(240, (textContainer?.size.width ?? 640) - 10)
+        let lineW: CGFloat = {
+            if proposedLineFragment.width > 40,
+               proposedLineFragment.width.isFinite,
+               proposedLineFragment.width < 100_000 {
+                return proposedLineFragment.width
+            }
+            return maxW
+        }()
         guard let block = textAttachment as? EngramBlockAttachment else {
             return CGRect(x: 0, y: 0, width: maxW, height: 60)
         }
@@ -276,12 +536,38 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
             let captionExtra: CGFloat = hasCaption ? 24 : 0
             return CGRect(x: 0, y: 0, width: max(80, targetW), height: max(48, targetW * ratio) + captionExtra)
         case .pdf:
-            return CGRect(x: 0, y: 0, width: min(maxW, 560), height: 260)
+            return CGRect(x: 0, y: 0, width: min(maxW, 560), height: layoutCoordinator.isPDFCollapsed ? 44 : 260)
         case .video:
             return CGRect(x: 0, y: 0, width: min(maxW, 560), height: 320)
-        case let .audio(_, _, transcript):
-            let hasTranscript = !(transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            return CGRect(x: 0, y: 0, width: min(maxW, 540), height: hasTranscript ? 136 : 84)
+        case let .audio(url, filename, transcript):
+            let targetW = min(lineW, 540)
+            let expanded = layoutCoordinator.isAudioExpanded
+            let fallbackH: CGFloat = expanded ? 136 : 68
+            if let cached = layoutCoordinator.readAudioHeight(width: targetW, expanded: expanded),
+               cached.isFinite, cached > 20, cached < 10_000 {
+                return CGRect(x: 0, y: 0, width: targetW, height: max(56, ceil(cached) + 2))
+            }
+            if Thread.isMainThread {
+                let theme = block.theme
+                let measured = MainActor.assumeIsolated {
+                    AttachmentLayoutCoordinator.measureHostedHeight(
+                        InlineAudioCardView(
+                            url: url,
+                            filename: filename,
+                            transcript: transcript,
+                            theme: theme,
+                            initialShowTranscript: expanded
+                        ),
+                        width: targetW,
+                        theme: theme
+                    )
+                }
+                if measured.isFinite, measured > 20, measured < 10_000 {
+                    layoutCoordinator.storeAudioHeight(measured, width: targetW, expanded: expanded)
+                    return CGRect(x: 0, y: 0, width: targetW, height: max(56, ceil(measured) + 2))
+                }
+            }
+            return CGRect(x: 0, y: 0, width: targetW, height: fallbackH)
         case .sketch:
             return CGRect(x: 0, y: 0, width: min(maxW, 560), height: 220)
         case let .embed(_, _, previewMarkdown):
@@ -291,8 +577,31 @@ public final class EngramAttachmentViewProvider: NSTextAttachmentViewProvider {
         case .file:
             return CGRect(x: 0, y: 0, width: min(maxW, 420), height: 58)
         case let .table(model, _):
-            let height = CGFloat(max(2, model.rowCount)) * 34 + 34
-            return CGRect(x: 0, y: 0, width: maxW, height: height)
+            let targetW = lineW
+            let floorHeight = CGFloat(max(2, model.rowCount)) * 34 + 34
+            if let cached = layoutCoordinator.readTableHeight(width: targetW, model: model, themeID: block.theme.id),
+               cached.isFinite, cached > 20, cached < 10_000 {
+                return CGRect(x: 0, y: 0, width: targetW, height: max(floorHeight, ceil(cached) + 4))
+            }
+            if Thread.isMainThread {
+                let theme = block.theme
+                let measured = MainActor.assumeIsolated {
+                    AttachmentLayoutCoordinator.measureHostedHeight(
+                        InlineGridTableView(
+                            initialModel: model,
+                            theme: theme,
+                            onCommit: { _ in }
+                        ),
+                        width: targetW,
+                        theme: theme
+                    )
+                }
+                if measured.isFinite, measured > 20, measured < 10_000 {
+                    layoutCoordinator.storeTableHeight(measured, width: targetW, model: model, themeID: theme.id)
+                    return CGRect(x: 0, y: 0, width: targetW, height: max(floorHeight, ceil(measured) + 4))
+                }
+            }
+            return CGRect(x: 0, y: 0, width: targetW, height: floorHeight)
         case .linkPreview:
             return CGRect(x: 0, y: 0, width: min(maxW, 520), height: 96)
         case let .mathBlock(source):
@@ -520,13 +829,14 @@ private final class ImageOverlayView: NSView {
     }
 }
 #else
+@MainActor
 private struct InlineIOSImageCardView: View {
     let url: URL
     let filename: String
     let caption: String?
     let ocrHighlightBoxes: [OCRWordBox]
     let theme: EngramTheme
-    let onRemove: (() -> Void)?
+    let onRemove: (@MainActor () -> Void)?
 
     var body: some View {
         VStack(spacing: 4) {
@@ -632,7 +942,12 @@ public struct InlineEmbedCardView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 8)
-                        if isHovering {
+                        #if os(iOS)
+                        let showOpenIcon = true
+                        #else
+                        let showOpenIcon = isHovering
+                        #endif
+                        if showOpenIcon {
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(dimCol)
@@ -736,15 +1051,24 @@ public struct InlineEmbedCardView: View {
 
 // MARK: - Inline PDF, Video, File, Link Preview & Interactive Grid Table Views
 
+@MainActor
 private struct InlinePDFCardView: View {
     let url: URL
     let filename: String
     let theme: EngramTheme
-    let onQuickLook: () -> Void
+    let onQuickLook: @MainActor () -> Void
+    let onRemove: (@MainActor () -> Void)?
+    let onTogglePreview: (@MainActor (Bool) -> Void)?
     @State private var showPreview = true
     @State private var isHovering = false
 
     var body: some View {
+        #if os(iOS)
+        let showActions = true
+        #else
+        let showActions = isHovering
+        #endif
+
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.richtext")
@@ -752,20 +1076,57 @@ private struct InlinePDFCardView: View {
                 Text(filename)
                     .font(.system(size: 12.5, weight: .medium))
                     .lineLimit(1)
-                Spacer()
-                if isHovering {
-                    Button(showPreview ? "Collapse" : "Expand") { showPreview.toggle() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                if showActions {
+                    Button {
+                        showPreview.toggle()
+                        onTogglePreview?(showPreview)
+                    } label: {
+                        #if os(iOS)
+                        Image(systemName: showPreview ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(Rectangle())
+                        #else
+                        Text(showPreview ? "Collapse" : "Expand")
+                        #endif
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(showPreview ? "Collapse" : "Expand")
+
                     Button("Quick Look", action: onQuickLook)
                         .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    Button("Open") { PlatformURLOpener.open(url) }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color(engramHex: theme.palette.accent))
+
+                    Button("Open") {
+                        #if os(iOS)
+                        if url.isFileURL {
+                            onQuickLook()
+                        } else {
+                            PlatformURLOpener.open(url)
+                        }
+                        #else
+                        PlatformURLOpener.open(url)
+                        #endif
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+
+                    if let onRemove {
+                        Button(role: .destructive, action: onRemove) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Color(engramHex: theme.palette.danger))
+                                .frame(minWidth: 22, minHeight: 22)
+                                .contentShape(Rectangle())
+                        }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Remove")
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -826,12 +1187,14 @@ private struct InlineVideoCardView: View {
     }
 }
 
+@MainActor
 private struct InlineFileCardView: View {
     let url: URL
     let filename: String
     let size: Int64
     let theme: EngramTheme
-    let onQuickLook: () -> Void
+    let onQuickLook: @MainActor () -> Void
+    let onRemove: (@MainActor () -> Void)?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -853,11 +1216,32 @@ private struct InlineFileCardView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
-            Spacer()
-            #if os(macOS)
-            Button("Quick Look", action: onQuickLook).controlSize(.small)
-            #endif
-            Button("Open") { PlatformURLOpener.open(url) }.controlSize(.small)
+            Spacer(minLength: 6)
+            Button("Quick Look", action: onQuickLook)
+                .controlSize(.small)
+            Button("Open") {
+                #if os(iOS)
+                if url.isFileURL {
+                    onQuickLook()
+                } else {
+                    PlatformURLOpener.open(url)
+                }
+                #else
+                PlatformURLOpener.open(url)
+                #endif
+            }
+            .controlSize(.small)
+            if let onRemove {
+                Button(role: .destructive, action: onRemove) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(engramHex: theme.palette.danger))
+                        .frame(minWidth: 24, minHeight: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -1003,6 +1387,8 @@ public struct InlineGridTableView: View {
                                     Text(cellValue.isEmpty ? " " : cellValue)
                                         .font(.system(size: 13.5, weight: rowIdx == 0 ? .semibold : .regular))
                                         .foregroundStyle(rowIdx == 0 ? headingCol : textCol)
+                                        .multilineTextAlignment(swiftAlignment(align))
+                                        .fixedSize(horizontal: false, vertical: true)
                                         .frame(maxWidth: .infinity, alignment: frameAlignment(align))
                                         .contentShape(Rectangle())
                                         .onTapGesture {
@@ -1226,6 +1612,42 @@ public final class EngramQuickLookCoordinator: NSObject, @preconcurrency QLPrevi
 
     public func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
         previewURL as NSURL?
+    }
+}
+#else
+@MainActor
+private final class EngramIOSQuickLookCoordinator: NSObject, @preconcurrency QLPreviewControllerDataSource {
+    static let shared = EngramIOSQuickLookCoordinator()
+    private var previewURL: URL?
+
+    func preview(url: URL) {
+        self.previewURL = url
+        guard let presenter = Self.topViewController() else {
+            PlatformURLOpener.open(url)
+            return
+        }
+        let controller = QLPreviewController()
+        controller.dataSource = self
+        presenter.present(controller, animated: true)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+            ?? scenes.flatMap(\.windows).first
+        var current = keyWindow?.rootViewController
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
+    }
+
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+        previewURL == nil ? 0 : 1
+    }
+
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+        (previewURL as NSURL?) ?? NSURL()
     }
 }
 #endif

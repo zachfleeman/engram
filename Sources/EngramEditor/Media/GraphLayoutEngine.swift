@@ -384,7 +384,12 @@ public struct KnowledgeGraphView: View {
 
                     Spacer()
 
-                    if isCanvasHovering && (panOffset != .zero || abs(zoomScale - 1.0) > 0.02) {
+                    #if os(iOS)
+                    let showResetButton = true
+                    #else
+                    let showResetButton = isCanvasHovering && (panOffset != .zero || abs(zoomScale - 1.0) > 0.02)
+                    #endif
+                    if showResetButton {
                         Button("Reset View") {
                             panOffset = .zero
                             dragStartPan = .zero
@@ -392,14 +397,19 @@ public struct KnowledgeGraphView: View {
                             gestureBaseZoom = 1.0
                         }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(dimCol)
+                        #if os(iOS)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        #else
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
+                        #endif
                         .background(
-                            RoundedRectangle(cornerRadius: 5)
+                            RoundedRectangle(cornerRadius: 6)
                                 .fill(codeBg.opacity(0.92))
-                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(hairline, lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(hairline, lineWidth: 1))
                         )
                     }
                 }
@@ -581,9 +591,14 @@ public struct KnowledgeGraphView: View {
     private func hitTestNode(at screenPoint: CGPoint, in size: CGSize) -> String? {
         var bestID: String? = nil
         var bestDist = CGFloat.greatestFiniteMagnitude
+        #if os(iOS)
+        let minHitRadius: CGFloat = 22.0
+        #else
+        let minHitRadius: CGFloat = 14.0
+        #endif
         for node in laidOutNodes {
             let sp = worldToScreen(node.position, in: size)
-            let hitRadius = max(14.0, nodeRadius(for: node.degree) * zoomScale + 6.0)
+            let hitRadius = max(minHitRadius, nodeRadius(for: node.degree) * zoomScale + 6.0)
             let dist = hypot(screenPoint.x - sp.x, screenPoint.y - sp.y)
             if dist <= hitRadius && dist < bestDist {
                 bestDist = dist

@@ -1732,15 +1732,37 @@ public struct MarkdownParser: Sendable {
     }
 
     private func stripInlineFormatting(_ raw: String) -> String {
-        var s = raw
-        // Strip leading list / blockquote / heading markers
-        for prefix in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "- ", "* ", "+ ", "> "] {
+        var s = raw.trimmingCharacters(in: .whitespaces)
+
+        // 1. Strip leading blockquote markers (`> `), heading prefixes (`# `..`###### `), and list/task markers
+        while s.hasPrefix("> ") {
+            s = String(s.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        if s.hasPrefix("#") {
+            var hashCount = 0
+            var idx = s.startIndex
+            while idx < s.endIndex && s[idx] == "#" && hashCount < 6 {
+                hashCount += 1
+                idx = s.index(after: idx)
+            }
+            if hashCount >= 1 && hashCount <= 6 && idx < s.endIndex && (s[idx] == " " || s[idx] == "\t") {
+                while idx < s.endIndex && (s[idx] == " " || s[idx] == "\t") {
+                    idx = s.index(after: idx)
+                }
+                s = String(s[idx...])
+            }
+        }
+        for prefix in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "+ [ ] ", "+ [x] ", "+ [X] ", "- ", "* ", "+ "] {
             if s.hasPrefix(prefix) {
                 s = String(s.dropFirst(prefix.count))
                 break
             }
         }
-        // Strip simple inline delimiters
+
+        // 2. Strip image embeds (`![alt](url){width=N}`, `![[image.ext]]`) and unwrap links (`[label](url)` -> `label`)
+        s = stripLinksAndImagesForSnippet(s)
+
+        // 3. Strip multi-character inline delimiters
         s = s.replacingOccurrences(of: "***", with: "")
         s = s.replacingOccurrences(of: "**", with: "")
         s = s.replacingOccurrences(of: "__", with: "")
@@ -1749,7 +1771,148 @@ public struct MarkdownParser: Sendable {
         s = s.replacingOccurrences(of: "`", with: "")
         s = s.replacingOccurrences(of: "[[", with: "")
         s = s.replacingOccurrences(of: "]]", with: "")
+
+        // 4. Strip paired single `*italic*` and `_italic_` delimiters without breaking snake_case or math (`2 * 3`)
+        s = stripPairedSingleEmphasis(s)
+
+        // 5. Collapse excess spaces left behind by removed inline images
+        while s.contains("  ") {
+            s = s.replacingOccurrences(of: "  ", with: " ")
+        }
         return s.trimmingCharacters(in: .whitespaces)
+    }
+
+    private func stripLinksAndImagesForSnippet(_ text: String) -> String {
+        let units = Array(text.utf16)
+        let n = units.count
+        guard n > 0 else { return text }
+
+        var out: [UInt16] = []
+        out.reserveCapacity(n)
+        var i = 0
+
+        while i < n {
+            let ch = units[i]
+
+            if ch == ASCII.backslash && i + 1 < n {
+                out.append(ch)
+                out.append(units[i + 1])
+                i += 2
+                continue
+            }
+
+            // Obsidian media image embed `![[photo.png]]`
+            if ch == ASCII.bang && i + 2 < n && units[i + 1] == ASCII.lBracket && units[i + 2] == ASCII.lBracket,
+               let closeIdx = findDoubleChar(units, from: i + 3, end: n, ch: ASCII.rBracket),
+               closeIdx > i + 3 {
+                let innerStr = decodeUTF16(units, i + 3, closeIdx)
+                if let media = parseObsidianMediaEmbed(innerStr), media.isImage {
+                    i = closeIdx + 2
+                    continue
+                }
+            }
+
+            // Markdown image `![alt](dest)` (+ optional `{width=N}`)
+            if ch == ASCII.bang && i + 1 < n && units[i + 1] == ASCII.lBracket,
+               let img = parseMarkdownLinkOrImage(units, start: i + 1, end: n, isImage: true, allowPreviewSuffix: false) {
+                i = img.end
+                continue
+            }
+
+            // Markdown link `[label](url)` -> `label` (skip `[[wiki]]` and `[^footnote]`)
+            if ch == ASCII.lBracket,
+               !(i + 1 < n && (units[i + 1] == ASCII.lBracket || units[i + 1] == ASCII.caret)),
+               let link = parseMarkdownLinkOrImage(units, start: i, end: n, isImage: false, allowPreviewSuffix: true) {
+                if link.labelEnd > link.labelStart {
+                    let label = decodeUTF16(units, link.labelStart, link.labelEnd)
+                    if label.contains("[") {
+                        out.append(contentsOf: stripLinksAndImagesForSnippet(label).utf16)
+                    } else {
+                        out.append(contentsOf: units[link.labelStart..<link.labelEnd])
+                    }
+                }
+                i = link.end
+                continue
+            }
+
+            out.append(ch)
+            i += 1
+        }
+
+        return String(decoding: out, as: UTF16.self)
+    }
+
+    private func stripPairedSingleEmphasis(_ text: String) -> String {
+        let units = Array(text.utf16)
+        let n = units.count
+        guard n >= 3 else { return text }
+
+        func stripRange(_ start: Int, _ end: Int, into out: inout [UInt16]) {
+            var i = start
+            while i < end {
+                let ch = units[i]
+
+                if ch == ASCII.backslash && i + 1 < end {
+                    out.append(ch)
+                    out.append(units[i + 1])
+                    i += 2
+                    continue
+                }
+
+                if ch == ASCII.asterisk || ch == ASCII.underscore {
+                    let isUnderscore = (ch == ASCII.underscore)
+                    let prevIsWord = i > start && isWordChar(units[i - 1])
+                    let nextIsSpace = (i + 1 >= end) || units[i + 1] == ASCII.space || units[i + 1] == ASCII.tab
+                    let nextIsSame = (i + 1 < end) && units[i + 1] == ch
+                    let isDigitMathMultiply = !isUnderscore
+                        && i > start && isDigit(units[i - 1])
+                        && i + 1 < end && isDigit(units[i + 1])
+
+                    if !(isUnderscore && prevIsWord) && !nextIsSpace && !nextIsSame && !isDigitMathMultiply {
+                        if let closeIdx = findClosingSingleEmphasis(units, from: i + 1, end: end, ch: ch),
+                           closeIdx > i + 1 {
+                            stripRange(i + 1, closeIdx, into: &out)
+                            i = closeIdx + 1
+                            continue
+                        }
+                    }
+                }
+
+                out.append(ch)
+                i += 1
+            }
+        }
+
+        var out: [UInt16] = []
+        out.reserveCapacity(n)
+        stripRange(0, n, into: &out)
+        return String(decoding: out, as: UTF16.self)
+    }
+
+    private func findClosingSingleEmphasis(_ units: [UInt16], from: Int, end: Int, ch: UInt16) -> Int? {
+        let isUnderscore = (ch == ASCII.underscore)
+        var p = from
+        while p < end {
+            if units[p] == ASCII.backslash && p + 1 < end {
+                p += 2
+                continue
+            }
+            if units[p] == ch {
+                let nextSame = (p + 1 < end && units[p + 1] == ch)
+                let prevSame = (p > from && units[p - 1] == ch)
+                let prevIsSpace = (p > from && (units[p - 1] == ASCII.space || units[p - 1] == ASCII.tab))
+                let nextIsWord = (p + 1 < end && isWordChar(units[p + 1]))
+                let isDigitMathMultiply = !isUnderscore
+                    && p > from && isDigit(units[p - 1])
+                    && p + 1 < end && isDigit(units[p + 1])
+
+                if !nextSame && !prevSame && !prevIsSpace && !(isUnderscore && nextIsWord) && !isDigitMathMultiply {
+                    return p
+                }
+            }
+            p += 1
+        }
+        return nil
     }
 
     private func computeStats(text: String, frontMatterRange: NSRange?) -> (words: Int, chars: Int, paragraphs: Int) {

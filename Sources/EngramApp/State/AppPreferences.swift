@@ -223,6 +223,13 @@ public final class AppPreferences {
         return availableThemes.first { $0.id == id } ?? .graphite
     }
 
+    public func setFollowSystemAppearance(_ enabled: Bool, currentColorScheme: ColorScheme) {
+        if !enabled && followSystemAppearance {
+            themeID = activeTheme(for: currentColorScheme).id
+        }
+        followSystemAppearance = enabled
+    }
+
     public func zoomIn() {
         typography.fontSize = min(32, typography.fontSize + 1)
     }

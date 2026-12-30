@@ -13,6 +13,15 @@ struct ConflictCompareSheet: View {
     let onDismiss: () -> Void
 
     @State private var alignedRows: [AlignedRow]
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var selectedPane: ConflictPane = .original
+
+    private enum ConflictPane: String, CaseIterable {
+        case original = "Original"
+        case copy = "Conflict Copy"
+    }
+    #endif
 
     private enum CellKind: Equatable {
         case unchanged
@@ -58,6 +67,27 @@ struct ConflictCompareSheet: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        macOSBody
+            .onChange(of: originalBody) { _, updated in
+                alignedRows = Self.buildAlignedRows(original: updated, copy: copyBody)
+            }
+            .onChange(of: copyBody) { _, updated in
+                alignedRows = Self.buildAlignedRows(original: originalBody, copy: updated)
+            }
+        #else
+        iosBody
+            .onChange(of: originalBody) { _, updated in
+                alignedRows = Self.buildAlignedRows(original: updated, copy: copyBody)
+            }
+            .onChange(of: copyBody) { _, updated in
+                alignedRows = Self.buildAlignedRows(original: originalBody, copy: updated)
+            }
+        #endif
+    }
+
+    #if os(macOS)
+    private var macOSBody: some View {
         VStack(spacing: 0) {
             paneHeaders
 
@@ -65,34 +95,7 @@ struct ConflictCompareSheet: View {
                 .fill(theme.hairlineColor)
                 .frame(height: 0.5)
 
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(alignedRows) { row in
-                        HStack(alignment: .top, spacing: 0) {
-                            paneCell(
-                                lineNumber: row.leftLineNumber,
-                                text: row.leftText,
-                                kind: row.leftKind,
-                                isRightSide: false
-                            )
-
-                            Rectangle()
-                                .fill(theme.hairlineColor)
-                                .frame(width: 0.5)
-
-                            paneCell(
-                                lineNumber: row.rightLineNumber,
-                                text: row.rightText,
-                                kind: row.rightKind,
-                                isRightSide: true
-                            )
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.vertical, 8)
-            }
-            .background(theme.editorBgColor)
+            sideBySideScrollView
 
             Rectangle()
                 .fill(theme.hairlineColor)
@@ -102,13 +105,180 @@ struct ConflictCompareSheet: View {
         }
         .frame(width: 800, height: 500)
         .background(theme.editorBgColor)
-        .onChange(of: originalBody) { _, updated in
-            alignedRows = Self.buildAlignedRows(original: updated, copy: copyBody)
+    }
+    #endif
+
+    private var sideBySideScrollView: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(alignedRows) { row in
+                    HStack(alignment: .top, spacing: 0) {
+                        paneCell(
+                            lineNumber: row.leftLineNumber,
+                            text: row.leftText,
+                            kind: row.leftKind,
+                            isRightSide: false
+                        )
+
+                        Rectangle()
+                            .fill(theme.hairlineColor)
+                            .frame(width: 0.5)
+
+                        paneCell(
+                            lineNumber: row.rightLineNumber,
+                            text: row.rightText,
+                            kind: row.rightKind,
+                            isRightSide: true
+                        )
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 8)
         }
-        .onChange(of: copyBody) { _, updated in
-            alignedRows = Self.buildAlignedRows(original: originalBody, copy: updated)
+        .background(theme.editorBgColor)
+    }
+
+    #if os(iOS)
+    private var iosBody: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if horizontalSizeClass == .compact {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("Version", selection: $selectedPane) {
+                            ForEach(ConflictPane.allCases, id: \.self) { pane in
+                                Text(pane.rawValue).tag(pane)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .accessibilityLabel("Conflict version")
+
+                        let title = selectedPane == .original ? originalTitle : copyTitle
+                        Text(title.isEmpty ? "Untitled" : title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(theme.headingColor)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(theme.listBgColor)
+
+                    Rectangle()
+                        .fill(theme.hairlineColor)
+                        .frame(height: 0.5)
+
+                    compactSinglePaneScrollView
+                } else {
+                    paneHeaders
+
+                    Rectangle()
+                        .fill(theme.hairlineColor)
+                        .frame(height: 0.5)
+
+                    sideBySideScrollView
+                }
+
+                Rectangle()
+                    .fill(theme.hairlineColor)
+                    .frame(height: 0.5)
+
+                iosFooterBar
+            }
+            .background(theme.editorBgColor)
+            .navigationTitle("Compare Conflict")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(theme.listBgColor, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(theme.isDark ? .dark : .light, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        onDismiss()
+                    }
+                }
+            }
         }
     }
+
+    private var compactSinglePaneScrollView: some View {
+        let isCopy = (selectedPane == .copy)
+        let visibleRows = alignedRows.filter { isCopy ? ($0.rightText != nil) : ($0.leftText != nil) }
+
+        return ScrollView {
+            if visibleRows.isEmpty {
+                Text("Empty note")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(theme.dimTextColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(visibleRows) { row in
+                        paneCell(
+                            lineNumber: isCopy ? row.rightLineNumber : row.leftLineNumber,
+                            text: isCopy ? row.rightText : row.leftText,
+                            kind: isCopy ? row.rightKind : row.leftKind,
+                            isRightSide: isCopy
+                        )
+                    }
+                }
+                .padding(.vertical, 8)
+            }
+        }
+        .background(theme.editorBgColor)
+    }
+
+    @ViewBuilder
+    private var iosFooterBar: some View {
+        if horizontalSizeClass == .compact {
+            VStack(spacing: 8) {
+                Button {
+                    onKeepOriginal()
+                } label: {
+                    Text("Keep Original")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+
+                HStack(spacing: 8) {
+                    Button {
+                        onKeepCopy()
+                    } label: {
+                        Text("Keep Copy")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        onKeepBoth()
+                    } label: {
+                        Text("Keep Both")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(theme.listBgColor)
+        } else {
+            HStack(spacing: 10) {
+                Spacer()
+                Button("Keep Both") { onKeepBoth() }
+                    .buttonStyle(.bordered)
+                Button("Keep Copy") { onKeepCopy() }
+                    .buttonStyle(.bordered)
+                Button("Keep Original") { onKeepOriginal() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(theme.listBgColor)
+        }
+    }
+    #endif
 
     private var paneHeaders: some View {
         HStack(spacing: 0) {

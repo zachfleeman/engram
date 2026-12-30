@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import PhotosUI
 import UniformTypeIdentifiers
 import EngramCore
@@ -22,26 +23,46 @@ struct IOSEditorView: View {
     @State private var conflictOriginalNote: Note? = nil
     @State private var isAddingProperty = false
     @State private var canvasDocument: CanvasDocument? = nil
+    @State private var canvasNoteID: String? = nil
     @State private var unlockPassword = ""
     @State private var failedUnlockCount = 0
 
     var body: some View {
+        let explicitScheme: ColorScheme? = store.preferences.followSystemAppearance ? nil : (theme.isDark ? .dark : .light)
+        let canSwipeForInfo: Bool = {
+            guard let note = session.note, !showInfoSheet else { return false }
+            return !note.locked || session.isUnlockedLockedNote
+        }()
+
         Group {
             if let note = session.note {
                 let isUnlocked = !note.locked || session.isUnlockedLockedNote
                 if note.locked && !isUnlocked {
                     lockedScreen(for: note)
-                } else if session.hasCanvasAttachment, let canvasDoc = canvasDocument {
-                    SpatialCanvasView(
-                        document: canvasDoc,
-                        availableNotes: store.allNoteTitles.map { CanvasNoteItem(id: $0.id, title: $0.title, filePath: "\($0.title).md") },
-                        theme: theme,
-                        onOpenNote: { id in Task { await store.selectNote(id: id) } },
-                        onSave: { updated in
-                            canvasDocument = updated
-                            Task { await store.saveCanvasDocument(updated, for: note.id) }
+                } else if session.hasCanvasAttachment {
+                    if canvasNoteID == note.id, let canvasDoc = canvasDocument {
+                        let canvasNotes = store.allNoteTitles.map {
+                            CanvasNoteItem(id: $0.id, title: $0.title, filePath: "\($0.title).md")
                         }
-                    )
+                        SpatialCanvasView(
+                            document: canvasDoc,
+                            availableNotes: canvasNotes,
+                            theme: theme,
+                            onOpenNote: { target in
+                                openCanvasNoteTarget(target, availableNotes: canvasNotes)
+                            },
+                            onSave: { updated in
+                                guard canvasNoteID == note.id else { return }
+                                canvasDocument = updated
+                                Task { await store.saveCanvasDocument(updated, for: note.id) }
+                            }
+                        )
+                        .id(note.id)
+                    } else {
+                        ProgressView()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(theme.editorBgColor.ignoresSafeArea())
+                    }
                 } else {
                     VStack(spacing: 0) {
                         if note.isConflict {
@@ -63,10 +84,6 @@ struct IOSEditorView: View {
                                 session.applyPropertyMutation { FrontMatterParser.removeProperty(key: key, in: $0) }
                             }
                         )
-
-                        if let trigger = session.autocompleteTrigger {
-                            autocompleteBar(for: trigger)
-                        }
 
                         EngramMarkdownEditor(
                             noteID: note.id + (session.isUnlockedLockedNote ? "-unlocked" : ""),
@@ -118,6 +135,11 @@ struct IOSEditorView: View {
                             onRequestAudio: { showAudioSheet = true },
                             onRequestAttachMedia: { showAttachChooser = true }
                         )
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            if let trigger = session.autocompleteTrigger {
+                                autocompleteBar(for: trigger)
+                            }
+                        }
                     }
                     .background(theme.editorBgColor.ignoresSafeArea())
                 }
@@ -130,31 +152,23 @@ struct IOSEditorView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarColorScheme(theme.isDark ? .dark : .light, for: .navigationBar)
-        .toolbarBackground(theme.editorBgColor, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
         .toolbar { editorToolbar }
-        .overlay(alignment: .trailing) {
-            if let note = session.note, !note.locked || session.isUnlockedLockedNote {
-                Color.clear
-                    .frame(width: 24)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 24)
-                            .onEnded { value in
-                                if value.translation.width < -40,
-                                   abs(value.translation.width) > abs(value.translation.height) * 1.4 {
-                                    showInfoSheet = true
-                                }
-                            }
-                    )
+        .background {
+            RightEdgePanInstaller(isEnabled: canSwipeForInfo) {
+                showInfoSheet = true
             }
+            .allowsHitTesting(false)
         }
-        .task(id: session.note?.id) {
-            if let note = session.note, session.hasCanvasAttachment {
-                canvasDocument = await store.loadCanvasDocument(for: note.id)
-            } else {
-                canvasDocument = nil
-            }
+        .task(id: "\(session.note?.id ?? "")-\(session.hasCanvasAttachment)-\(session.isUnlockedLockedNote)") {
+            canvasDocument = nil
+            canvasNoteID = nil
+            guard let note = session.note, session.hasCanvasAttachment else { return }
+            let targetID = note.id
+            let loaded = await store.loadCanvasDocument(for: targetID)
+            guard !Task.isCancelled, session.note?.id == targetID else { return }
+            canvasDocument = loaded
+            canvasNoteID = loaded != nil ? targetID : nil
         }
         .confirmationDialog("Attach", isPresented: $showAttachChooser) {
             Button("Photo Library") { showPhotoPicker = true }
@@ -193,7 +207,7 @@ struct IOSEditorView: View {
         .sheet(isPresented: $showInfoSheet) {
             if let note = session.note {
                 IOSNoteInfoSheet(store: store, session: session, note: note, theme: theme)
-                    .preferredColorScheme(theme.isDark ? .dark : .light)
+                    .preferredColorScheme(explicitScheme)
                     .tint(theme.accentColor)
             }
         }
@@ -207,7 +221,7 @@ struct IOSEditorView: View {
                 },
                 onCancel: { showSketchSheet = false }
             )
-            .preferredColorScheme(theme.isDark ? .dark : .light)
+            .preferredColorScheme(explicitScheme)
             .tint(theme.accentColor)
         }
         .sheet(isPresented: $showAudioSheet) {
@@ -219,7 +233,7 @@ struct IOSEditorView: View {
                 },
                 onCancel: { showAudioSheet = false }
             )
-            .preferredColorScheme(theme.isDark ? .dark : .light)
+            .preferredColorScheme(explicitScheme)
             .tint(theme.accentColor)
         }
         .sheet(isPresented: $showVersionHistory) {
@@ -236,7 +250,7 @@ struct IOSEditorView: View {
                     },
                     onDismiss: { showVersionHistory = false }
                 )
-                .preferredColorScheme(theme.isDark ? .dark : .light)
+                .preferredColorScheme(explicitScheme)
                 .tint(theme.accentColor)
             }
         }
@@ -262,7 +276,7 @@ struct IOSEditorView: View {
                     },
                     onDismiss: { showConflictSheet = false }
                 )
-                .preferredColorScheme(theme.isDark ? .dark : .light)
+                .preferredColorScheme(explicitScheme)
                 .tint(theme.accentColor)
             }
         }
@@ -275,6 +289,17 @@ struct IOSEditorView: View {
         if let note = session.note {
             let isUnlocked = !note.locked || session.isUnlockedLockedNote
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if !store.backHistory.isEmpty {
+                    Button {
+                        Task { await store.goBack() }
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 15.5, weight: .medium))
+                            .foregroundStyle(theme.dimTextColor)
+                    }
+                    .accessibilityLabel("Previous Note")
+                }
+
                 if isUnlocked {
                     Button {
                         showInfoSheet = true
@@ -405,10 +430,15 @@ struct IOSEditorView: View {
                 }
             }
 
-            Button("Unlock") { attemptUnlock() }
-                .buttonStyle(.borderedProminent)
-                .tint(theme.accentColor)
-                .disabled(unlockPassword.isEmpty)
+            Button {
+                attemptUnlock()
+            } label: {
+                Text("Unlock")
+                    .foregroundStyle(theme.onAccentColor)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(theme.accentColor)
+            .disabled(unlockPassword.isEmpty)
 
             if failedUnlockCount > 0 {
                 if let hint = store.vaultHint, !hint.isEmpty {
@@ -428,6 +458,7 @@ struct IOSEditorView: View {
         .background(theme.editorBgColor.ignoresSafeArea())
         .task(id: note.id) {
             failedUnlockCount = 0
+            guard store.suppressAutoBiometricNoteID != note.id else { return }
             if store.preferences.touchIDEnabled && BiometricVaultCache.canUseTouchID() {
                 await attemptBiometricUnlock()
             }
@@ -498,8 +529,40 @@ struct IOSEditorView: View {
                 .padding(.vertical, 6)
             }
             .background(theme.listBgColor)
-            .overlay(alignment: .bottom) {
+            .overlay(alignment: .top) {
                 Rectangle().fill(theme.hairlineColor).frame(height: 0.5)
+            }
+        }
+    }
+
+    private func openCanvasNoteTarget(_ target: String, availableNotes: [CanvasNoteItem]) {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let strippedName: String = {
+            let lastComponent = (trimmed as NSString).lastPathComponent
+            if lastComponent.lowercased().hasSuffix(".md") {
+                return String(lastComponent.dropLast(3))
+            }
+            return lastComponent
+        }()
+
+        if let matched = availableNotes.first(where: {
+            $0.id == trimmed
+                || $0.filePath == trimmed
+                || $0.filePath.caseInsensitiveCompare(trimmed) == .orderedSame
+                || $0.title == trimmed
+                || $0.title.caseInsensitiveCompare(strippedName) == .orderedSame
+        }) {
+            Task { await store.selectNote(id: matched.id) }
+            return
+        }
+
+        Task {
+            if let byID = try? await store.engine.reader.fetchNote(id: trimmed) {
+                await store.selectNote(id: byID.id)
+            } else if let byTitle = try? await store.engine.reader.fetchNoteByTitleOrAlias(strippedName) {
+                await store.selectNote(id: byTitle.id)
             }
         }
     }
@@ -640,5 +703,155 @@ private struct IOSNoteInfoSheet: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Non-Blocking Right-Edge Screen Pan Recognizer
+
+private struct RightEdgePanInstaller: UIViewRepresentable {
+    var isEnabled: Bool
+    var onSwipeInward: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isEnabled: isEnabled, onSwipeInward: onSwipeInward)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onWindowChange = { [weak coordinator = context.coordinator] anchor in
+            coordinator?.attachIfNeeded(from: anchor)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onSwipeInward = onSwipeInward
+        context.coordinator.attachIfNeeded(from: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        uiView.onWindowChange = nil
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChange: ((AnchorView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(self)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled: Bool {
+            didSet { recognizer?.isEnabled = isEnabled }
+        }
+        var onSwipeInward: () -> Void
+        private weak var attachedView: UIView?
+        private var recognizer: UIScreenEdgePanGestureRecognizer?
+        private var didTrigger = false
+
+        init(isEnabled: Bool, onSwipeInward: @escaping () -> Void) {
+            self.isEnabled = isEnabled
+            self.onSwipeInward = onSwipeInward
+        }
+
+        func attachIfNeeded(from anchor: UIView) {
+            guard anchor.window != nil else {
+                detach()
+                return
+            }
+            let target = Self.findHostView(for: anchor)
+            guard target !== attachedView else {
+                recognizer?.isEnabled = isEnabled
+                return
+            }
+            detach()
+            guard let target else { return }
+
+            let pan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+            pan.edges = .right
+            pan.cancelsTouchesInView = false
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            pan.isEnabled = isEnabled
+            pan.delegate = self
+            target.addGestureRecognizer(pan)
+            attachedView = target
+            recognizer = pan
+        }
+
+        func detach() {
+            if let recognizer, let attachedView {
+                attachedView.removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+            attachedView = nil
+            didTrigger = false
+        }
+
+        private static func findHostView(for view: UIView) -> UIView? {
+            var responder: UIResponder? = view.next
+            while let current = responder {
+                if let vc = current as? UIViewController {
+                    return vc.view
+                }
+                responder = current.next
+            }
+            return view.window
+        }
+
+        @objc private func handleEdgePan(_ pan: UIScreenEdgePanGestureRecognizer) {
+            guard isEnabled else { return }
+            let translation = pan.translation(in: pan.view)
+            let velocity = pan.velocity(in: pan.view)
+            switch pan.state {
+            case .began:
+                didTrigger = false
+            case .changed:
+                if !didTrigger,
+                   translation.x < -44,
+                   abs(translation.x) > abs(translation.y) * 1.4 {
+                    didTrigger = true
+                    onSwipeInward()
+                }
+            case .ended:
+                if !didTrigger,
+                   (translation.x < -36 || velocity.x < -300),
+                   abs(translation.x) > abs(translation.y) * 1.4 {
+                    didTrigger = true
+                    onSwipeInward()
+                }
+                didTrigger = false
+            case .cancelled, .failed:
+                didTrigger = false
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard isEnabled, let pan = gestureRecognizer as? UIScreenEdgePanGestureRecognizer else {
+                return false
+            }
+            let velocity = pan.velocity(in: pan.view)
+            let translation = pan.translation(in: pan.view)
+            if abs(translation.x) > 1 || abs(translation.y) > 1 {
+                return translation.x < 0 && abs(translation.x) > abs(translation.y) * 1.2
+            }
+            return velocity.x < 0 && abs(velocity.x) > abs(velocity.y) * 1.2
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
     }
 }

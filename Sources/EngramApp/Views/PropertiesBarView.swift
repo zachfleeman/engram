@@ -11,11 +11,30 @@ struct PropertiesBarView: View {
     let onRemoveProperty: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var userExpandedOverride: Bool? = nil
+    #else
     @State private var isExpanded: Bool = true
+    #endif
     @State private var isHeaderHovered: Bool = false
     @State private var newKey: String = ""
     @State private var newValue: String = ""
     @FocusState private var addFieldFocus: AddFieldFocus?
+
+    #if os(iOS)
+    private var isExpanded: Bool {
+        userExpandedOverride ?? (horizontalSizeClass != .compact)
+    }
+
+    private func setExpanded(_ expanded: Bool) {
+        userExpandedOverride = expanded
+    }
+    #else
+    private func setExpanded(_ expanded: Bool) {
+        isExpanded = expanded
+    }
+    #endif
 
     private enum AddFieldFocus: Hashable {
         case key
@@ -48,23 +67,34 @@ struct PropertiesBarView: View {
                 headerRow
 
                 if isExpanded {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(properties) { property in
-                            PropertyBarRow(
-                                property: property,
-                                isReadOnly: isReadOnly,
-                                theme: theme,
-                                onSetProperty: onSetProperty,
-                                onRemoveProperty: onRemoveProperty
-                            )
+                    #if os(iOS)
+                    if horizontalSizeClass == .compact {
+                        ViewThatFits(in: .vertical) {
+                            propertyRowsContent
+                            ScrollViewReader { proxy in
+                                ScrollView {
+                                    propertyRowsContent
+                                }
+                                .frame(height: 160)
+                                .onAppear {
+                                    if isAddingProperty {
+                                        proxy.scrollTo("add-property-row", anchor: .bottom)
+                                    }
+                                }
+                                .onChange(of: isAddingProperty) { _, adding in
+                                    if adding {
+                                        proxy.scrollTo("add-property-row", anchor: .bottom)
+                                    }
+                                }
+                            }
                         }
-
-                        if isAddingProperty && !isReadOnly {
-                            addPropertyRow
-                        }
+                        .frame(maxHeight: 160)
+                    } else {
+                        propertyRowsContent
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
+                    #else
+                    propertyRowsContent
+                    #endif
                 }
 
                 Rectangle()
@@ -76,7 +106,7 @@ struct PropertiesBarView: View {
                 if adding && !isReadOnly {
                     if !isExpanded {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                            isExpanded = true
+                            setExpanded(true)
                         }
                     }
                     newKey = ""
@@ -88,18 +118,39 @@ struct PropertiesBarView: View {
             }
             .onAppear {
                 if isAddingProperty && !isReadOnly {
-                    isExpanded = true
+                    setExpanded(true)
                     addFieldFocus = .key
                 }
             }
         }
     }
 
+    private var propertyRowsContent: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(properties) { property in
+                PropertyBarRow(
+                    property: property,
+                    isReadOnly: isReadOnly,
+                    theme: theme,
+                    onSetProperty: onSetProperty,
+                    onRemoveProperty: onRemoveProperty
+                )
+            }
+
+            if isAddingProperty && !isReadOnly {
+                addPropertyRow
+                    .id("add-property-row")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+    }
+
     private var headerRow: some View {
         HStack(spacing: 6) {
             Button {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                    isExpanded.toggle()
+                    setExpanded(!isExpanded)
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -109,7 +160,7 @@ struct PropertiesBarView: View {
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
                         .frame(width: 10, height: 10)
 
-                    Text("Properties")
+                    Text(!isExpanded && !properties.isEmpty ? "Properties (\(properties.count))" : "Properties")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.dimTextColor)
                 }
@@ -122,18 +173,26 @@ struct PropertiesBarView: View {
             Spacer()
 
             if !isReadOnly && !isAddingProperty {
+                #if os(iOS)
+                let showAddButton = true
+                let addButtonSize: CGFloat = 26
+                #else
+                let showAddButton = isHeaderHovered
+                let addButtonSize: CGFloat = 18
+                #endif
+
                 Button {
                     isAddingProperty = true
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(theme.dimTextColor)
-                        .frame(width: 18, height: 18)
+                        .frame(width: addButtonSize, height: addButtonSize)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(isHeaderHovered ? 0.8 : 0)
-                .allowsHitTesting(isHeaderHovered)
+                .opacity(showAddButton ? 0.8 : 0)
+                .allowsHitTesting(showAddButton)
                 .help("Add Property")
                 .accessibilityLabel("Add Property")
             }
@@ -150,6 +209,10 @@ struct PropertiesBarView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(theme.textColor)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
                 .focused($addFieldFocus, equals: .key)
                 .frame(width: 110, alignment: .leading)
                 .onSubmit {
@@ -262,18 +325,26 @@ private struct PropertyBarRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if !isReadOnly && !property.key.isEmpty {
+                #if os(iOS)
+                let showRemoveButton = true
+                let removeButtonSize: CGFloat = 24
+                #else
+                let showRemoveButton = isHovered
+                let removeButtonSize: CGFloat = 18
+                #endif
+
                 Button {
                     onRemoveProperty(property.key)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(theme.dimTextColor)
-                        .frame(width: 18, height: 18)
+                        .frame(width: removeButtonSize, height: removeButtonSize)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(isHovered ? 0.75 : 0)
-                .allowsHitTesting(isHovered)
+                .opacity(showRemoveButton ? 0.75 : 0)
+                .allowsHitTesting(showRemoveButton)
                 .help("Remove \(property.key)")
                 .accessibilityLabel("Remove \(property.key)")
             }
@@ -343,6 +414,10 @@ private struct PropertyBarRow: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5).monospacedDigit())
                 .foregroundStyle(theme.textColor)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
                 .focused($isFieldFocused)
                 .disabled(isReadOnly)
                 .onSubmit { commitScalar() }

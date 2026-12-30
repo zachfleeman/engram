@@ -108,6 +108,8 @@ struct IOSSettingsView: View {
 
                 if isCustomDateFormat {
                     TextField("Pattern (e.g. yyyy-MM-dd)", text: $preferences.dailyNoteDateFormat)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                     LabeledContent("Preview", value: Self.formatToday(using: preferences.dailyNoteDateFormat))
                 }
 
@@ -116,6 +118,8 @@ struct IOSSettingsView: View {
                     Spacer()
                     Text("#").foregroundStyle(.secondary)
                     TextField("daily", text: $preferences.dailyNoteTag)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 160)
                 }
@@ -147,6 +151,8 @@ struct IOSSettingsView: View {
     private var editorSettings: some View {
         let theme = preferences.activeTheme(for: systemColorScheme)
         let fonts = EngramFonts.availableFontFamilies
+        let lineHeight = preferences.typography.fontSize * preferences.typography.lineHeightMultiple
+        let previewHeight = CGFloat(min(320.0, max(200.0, ceil(5.5 * lineHeight + 3.0 * preferences.typography.paragraphSpacing + 38.0))))
         return Form {
             Section {
                 EngramMarkdownEditor(
@@ -162,8 +168,19 @@ struct IOSSettingsView: View {
                     onToggleFold: { _, _ in },
                     onAutocompleteChanged: { _ in }
                 )
-                .frame(height: 156)
+                .frame(height: previewHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .scrollDisabled(true)
+                .allowsHitTesting(false)
+                .onAppear {
+                    previewController.textView?.isScrollEnabled = false
+                    previewController.textView?.isUserInteractionEnabled = false
+                    previewController.textView?.contentOffset = .zero
+                }
+                .onChange(of: preferences.typography) { _, _ in
+                    previewController.textView?.isScrollEnabled = false
+                    previewController.textView?.contentOffset = .zero
+                }
                 .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
             }
 
@@ -238,7 +255,13 @@ struct IOSSettingsView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Toggle("Match system appearance", isOn: $preferences.followSystemAppearance)
+                Toggle(
+                    "Match system appearance",
+                    isOn: Binding(
+                        get: { preferences.followSystemAppearance },
+                        set: { preferences.setFollowSystemAppearance($0, currentColorScheme: systemColorScheme) }
+                    )
+                )
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(uiColor: .secondarySystemGroupedBackground)))

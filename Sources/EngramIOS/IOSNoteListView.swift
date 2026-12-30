@@ -7,6 +7,7 @@ struct IOSNoteListView: View {
     @Bindable var preferences: AppPreferences
     let theme: EngramTheme
     let showSidebarButton: Bool
+    var toolbarColorSchemeOverride: ColorScheme? = nil
     let onToggleSidebar: (() -> Void)?
     let onSelectNote: () -> Void
     let onOpenSettings: () -> Void
@@ -33,9 +34,9 @@ struct IOSNoteListView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarColorScheme(theme.isDark ? .dark : .light, for: .navigationBar)
+        .toolbarColorScheme(toolbarColorSchemeOverride ?? (theme.isDark ? .dark : .light), for: .navigationBar)
         .toolbarBackground(theme.listBgColor, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarBackgroundVisibility(toolbarColorSchemeOverride != nil ? .visible : .hidden, for: .navigationBar)
         .toolbar { listToolbar }
         .alert(
             "Delete Note Permanently?",
@@ -151,7 +152,7 @@ struct IOSNoteListView: View {
         } label: {
             Image(systemName: "square.and.pencil")
                 .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.onAccentColor)
                 .frame(width: 56, height: 56)
                 .background(
                     Circle()
@@ -219,7 +220,6 @@ struct IOSNoteListView: View {
             selectedNoteID: store.activeNote?.id,
             theme: theme,
             onSelectNote: { id in
-                preferences.showAsTable = false
                 Task {
                     await store.selectNote(id: id)
                     onSelectNote()

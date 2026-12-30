@@ -27,6 +27,24 @@ final class EngramMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+struct ActiveEditorSessionKey: FocusedValueKey {
+    typealias Value = EditorSession
+}
+
+extension FocusedValues {
+    var activeEditorSession: EditorSession? {
+        get { self[ActiveEditorSessionKey.self] }
+        set { self[ActiveEditorSessionKey.self] = newValue }
+    }
+}
+
+enum EditorPaneCommand {
+    static let triggerAddProperty = Notification.Name("com.zfleeman.engram.editorPane.addProperty")
+    static let triggerSketch = Notification.Name("com.zfleeman.engram.editorPane.sketch")
+    static let triggerAudio = Notification.Name("com.zfleeman.engram.editorPane.audio")
+    static let triggerVersionHistory = Notification.Name("com.zfleeman.engram.editorPane.versionHistory")
+}
+
 @main
 struct EngramApp: App {
     @NSApplicationDelegateAdaptor(EngramMacAppDelegate.self) private var appDelegate
@@ -38,12 +56,7 @@ struct EngramApp: App {
 
     @State private var searchFocusToken: Int = 0
     @State private var keepKeyWindowOnTop: Bool = false
-    @State private var showVersionHistory: Bool = false
-    @State private var historyRevisions: [NoteRevision] = []
     @State private var showSaveSearchSheet: Bool = false
-    @State private var showSketchMenuSheet: Bool = false
-    @State private var showAudioMenuSheet: Bool = false
-    @State private var isAddingProperty: Bool = false
 
     @Environment(\.openWindow) private var openWindow
 
@@ -103,12 +116,7 @@ struct EngramApp: App {
                 store: store,
                 preferences: preferences,
                 searchFocusToken: searchFocusToken,
-                showVersionHistory: $showVersionHistory,
-                historyRevisions: $historyRevisions,
-                showSaveSearchSheet: $showSaveSearchSheet,
-                showSketchMenuSheet: $showSketchMenuSheet,
-                showAudioMenuSheet: $showAudioMenuSheet,
-                isAddingProperty: $isAddingProperty
+                showSaveSearchSheet: $showSaveSearchSheet
             )
             .frame(minWidth: 780, minHeight: 520)
             .task {
@@ -151,7 +159,15 @@ struct EngramApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
-            engramMenuCommands
+            EngramMenuCommands(
+                store: store,
+                preferences: preferences,
+                cloudKitAdapter: cloudKitAdapter,
+                searchFocusToken: $searchFocusToken,
+                keepKeyWindowOnTop: $keepKeyWindowOnTop,
+                showSaveSearchSheet: $showSaveSearchSheet,
+                openWindow: openWindow
+            )
         }
 
         WindowGroup(id: "detached-note", for: String.self) { $noteID in
@@ -360,11 +376,40 @@ struct EngramApp: App {
         if let title, let found = try? await store.engine.reader.fetchNoteByTitleOrAlias(title) { return found.id }
         return nil
     }
+}
 
-    // MARK: - Menu Commands
+// MARK: - Menu Commands
 
-    @CommandsBuilder
-    private var engramMenuCommands: some Commands {
+private struct EngramMenuCommands: Commands {
+    @Bindable var store: LibraryStore
+    @Bindable var preferences: AppPreferences
+    let cloudKitAdapter: CloudKitSyncAdapter
+    @Binding var searchFocusToken: Int
+    @Binding var keepKeyWindowOnTop: Bool
+    @Binding var showSaveSearchSheet: Bool
+    let openWindow: OpenWindowAction
+
+    @FocusedValue(\.activeEditorSession) private var focusedSession
+
+    private var targetSession: EditorSession {
+        if let responderView = NSApp?.keyWindow?.firstResponder as? NSView {
+            if let split = store.splitSession,
+               let splitTV = split.editorController.textView,
+               responderView === splitTV || responderView.isDescendant(of: splitTV) {
+                return split
+            }
+            if let primaryTV = store.primarySession.editorController.textView,
+               responderView === primaryTV || responderView.isDescendant(of: primaryTV) {
+                return store.primarySession
+            }
+        }
+        return focusedSession ?? store.primarySession
+    }
+
+    var body: some Commands {
+        let activeSession = targetSession
+        let activeNote = activeSession.note
+
         CommandGroup(replacing: .newItem) {
             Button("New Note") {
                 Task { await store.createNewNote() }
@@ -435,11 +480,11 @@ struct EngramApp: App {
             Menu("Export As") {
                 ForEach(ExportFormat.allCases, id: \.self) { fmt in
                     Button(fmt.label) {
-                        exportActiveNote(as: fmt)
+                        exportNote(in: targetSession, as: fmt)
                     }
                 }
             }
-            .disabled(store.activeNote == nil || store.activeNote?.locked == true)
+            .disabled(activeNote == nil || activeNote?.locked == true)
 
             Button("Export All…") {
                 exportAllNotesAsFolders()
@@ -448,18 +493,18 @@ struct EngramApp: App {
             Divider()
 
             Button("Revert To…") {
-                Task {
-                    historyRevisions = await store.fetchRevisionsForActiveNote()
-                    showVersionHistory = true
-                }
+                NotificationCenter.default.post(
+                    name: EditorPaneCommand.triggerVersionHistory,
+                    object: targetSession.id
+                )
             }
-            .disabled(store.activeNote == nil)
+            .disabled(activeNote == nil || activeSession.isLazyDraft)
 
             Button("Print…") {
-                printActiveNote()
+                printNote(in: targetSession)
             }
             .keyboardShortcut("p", modifiers: .command)
-            .disabled(store.activeNote == nil || (store.activeNote?.locked == true && !store.primarySession.isUnlockedLockedNote))
+            .disabled(activeNote == nil || (activeNote?.locked == true && !activeSession.isUnlockedLockedNote))
 
             Divider()
 
@@ -513,22 +558,22 @@ struct EngramApp: App {
             Menu("Copy As") {
                 ForEach(CopyAsFormat.allCases, id: \.self) { fmt in
                     Button(fmt.label) {
-                        copyActiveNote(as: fmt)
+                        copyNote(in: targetSession, as: fmt)
                     }
                 }
             }
-            .disabled(store.activeNote == nil || (store.activeNote?.locked == true && !store.primarySession.isUnlockedLockedNote))
+            .disabled(activeNote == nil || (activeNote?.locked == true && !activeSession.isUnlockedLockedNote))
         }
 
         CommandGroup(after: .textEditing) {
             Menu("Find") {
                 Button("Find…") {
-                    store.editorController.openFindBar(replace: false)
+                    targetSession.editorController.openFindBar(replace: false)
                 }
                 .keyboardShortcut("f", modifiers: .command)
 
                 Button("Find and Replace…") {
-                    store.editorController.openFindBar(replace: true)
+                    targetSession.editorController.openFindBar(replace: true)
                 }
                 .keyboardShortcut("f", modifiers: [.command, .option])
 
@@ -543,104 +588,117 @@ struct EngramApp: App {
         }
 
         CommandMenu("Format") {
-            Button("Bold") { store.editorController.toggleInline(.bold) }
+            Button("Bold") { targetSession.editorController.toggleInline(.bold) }
                 .keyboardShortcut("b", modifiers: .command)
-            Button("Italic") { store.editorController.toggleInline(.italic) }
+            Button("Italic") { targetSession.editorController.toggleInline(.italic) }
                 .keyboardShortcut("i", modifiers: .command)
-            Button("Underline") { store.editorController.toggleInline(.underline) }
+            Button("Underline") { targetSession.editorController.toggleInline(.underline) }
                 .keyboardShortcut("u", modifiers: .command)
-            Button("Strikethrough") { store.editorController.toggleInline(.strikethrough) }
+            Button("Strikethrough") { targetSession.editorController.toggleInline(.strikethrough) }
                 .keyboardShortcut("u", modifiers: [.command, .shift])
-            Button("Highlight") { store.editorController.toggleInline(.highlight(.yellow)) }
+            Button("Highlight") { targetSession.editorController.toggleInline(.highlight(.yellow)) }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-            Button("Inline Code") { store.editorController.toggleInline(.inlineCode) }
+            Button("Inline Code") { targetSession.editorController.toggleInline(.inlineCode) }
                 .keyboardShortcut("c", modifiers: [.command, .option])
             Button("Code Block") {
-                store.editorController.insertSnippet("```\n\n```", caretOffsetFromEnd: 4)
+                targetSession.editorController.insertSnippet("```\n\n```", caretOffsetFromEnd: 4)
             }
             .keyboardShortcut("c", modifiers: [.command, .control])
 
             Divider()
 
-            Button("Link") { store.editorController.insertLink() }
+            Button("Link") { targetSession.editorController.insertLink() }
                 .keyboardShortcut("k", modifiers: .command)
-            Button("Link to Note") { store.editorController.insertWikiLink() }
+            Button("Link to Note") { targetSession.editorController.insertWikiLink() }
                 .keyboardShortcut("d", modifiers: .command)
-            Button("Footnote") { store.editorController.insertFootnote() }
+            Button("Footnote") { targetSession.editorController.insertFootnote() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-            Button("Horizontal Line") { store.editorController.insertSnippet("\n---\n") }
+            Button("Horizontal Line") { targetSession.editorController.insertSnippet("\n---\n") }
                 .keyboardShortcut("s", modifiers: [.command, .option])
             Button("Add Property") {
-                isAddingProperty = true
+                NotificationCenter.default.post(
+                    name: EditorPaneCommand.triggerAddProperty,
+                    object: targetSession.id
+                )
             }
-            .disabled(!store.primarySession.isEditable)
+            .disabled(!activeSession.isEditable)
 
             Divider()
 
-            Button("Sketch") { showSketchMenuSheet = true }
-                .disabled(!store.primarySession.isEditable)
-            Button("Record Audio") { showAudioMenuSheet = true }
-                .disabled(!store.primarySession.isEditable)
+            Button("Sketch") {
+                NotificationCenter.default.post(
+                    name: EditorPaneCommand.triggerSketch,
+                    object: targetSession.id
+                )
+            }
+            .disabled(!activeSession.isEditable)
+            Button("Record Audio") {
+                NotificationCenter.default.post(
+                    name: EditorPaneCommand.triggerAudio,
+                    object: targetSession.id
+                )
+            }
+            .disabled(!activeSession.isEditable)
 
             Divider()
 
             ForEach(1...6, id: \.self) { level in
                 Button("Heading \(level)") {
-                    store.editorController.applyBlock(.heading(level))
+                    targetSession.editorController.applyBlock(.heading(level))
                 }
                 .keyboardShortcut(KeyEquivalent(Character("\(level)")), modifiers: .command)
             }
 
             Divider()
 
-            Button("Todo") { store.editorController.applyBlock(.todoList) }
+            Button("Todo") { targetSession.editorController.applyBlock(.todoList) }
                 .keyboardShortcut("t", modifiers: .command)
-            Button("Mark as Done") { store.editorController.toggleTask() }
+            Button("Mark as Done") { targetSession.editorController.toggleTask() }
                 .keyboardShortcut(".", modifiers: .command)
-            Button("Bullet List") { store.editorController.applyBlock(.bulletList) }
+            Button("Bullet List") { targetSession.editorController.applyBlock(.bulletList) }
                 .keyboardShortcut("l", modifiers: .command)
-            Button("Numbered List") { store.editorController.applyBlock(.orderedList) }
+            Button("Numbered List") { targetSession.editorController.applyBlock(.orderedList) }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
-            Button("Blockquote") { store.editorController.applyBlock(.blockquote) }
+            Button("Blockquote") { targetSession.editorController.applyBlock(.blockquote) }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
-            Button("Fold") { store.editorController.toggleFoldAtSelection() }
+            Button("Fold") { targetSession.editorController.toggleFoldAtSelection() }
                 .keyboardShortcut("'", modifiers: .command)
-            Button("Fold All") { store.editorController.foldAllHeadings(true) }
-            Button("Unfold All") { store.editorController.foldAllHeadings(false) }
+            Button("Fold All") { targetSession.editorController.foldAllHeadings(true) }
+            Button("Unfold All") { targetSession.editorController.foldAllHeadings(false) }
 
             Divider()
 
             Menu("Table") {
                 Button("New Table") {
-                    store.editorController.insertSnippet("\n" + TableOperations.emptyTableMarkdown() + "\n")
+                    targetSession.editorController.insertSnippet("\n" + TableOperations.emptyTableMarkdown() + "\n")
                 }
                 .keyboardShortcut("t", modifiers: [.command, .option])
-                Button("Add Row") { store.editorController.mutateTable(.addRowBelow) }
+                Button("Add Row") { targetSession.editorController.mutateTable(.addRowBelow) }
                     .keyboardShortcut(.downArrow, modifiers: [.command, .control])
-                Button("Add Column") { store.editorController.mutateTable(.addColumnAfter) }
+                Button("Add Column") { targetSession.editorController.mutateTable(.addColumnAfter) }
                     .keyboardShortcut(.rightArrow, modifiers: [.command, .control])
-                Button("Delete Row") { store.editorController.mutateTable(.deleteRow) }
+                Button("Delete Row") { targetSession.editorController.mutateTable(.deleteRow) }
                     .keyboardShortcut(.delete, modifiers: [.command, .control])
-                Button("Delete Column") { store.editorController.mutateTable(.deleteColumn) }
+                Button("Delete Column") { targetSession.editorController.mutateTable(.deleteColumn) }
                     .keyboardShortcut(.delete, modifiers: [.command, .control, .shift])
             }
 
             Menu("Insert Date") {
                 let now = Date()
                 Button(now.formatted(date: .long, time: .shortened)) {
-                    store.editorController.insertSnippet(Date().formatted(date: .long, time: .shortened))
+                    targetSession.editorController.insertSnippet(Date().formatted(date: .long, time: .shortened))
                 }
                 .keyboardShortcut("7", modifiers: [.command, .shift])
                 Button(now.formatted(date: .long, time: .omitted)) {
-                    store.editorController.insertSnippet(Date().formatted(date: .long, time: .omitted))
+                    targetSession.editorController.insertSnippet(Date().formatted(date: .long, time: .omitted))
                 }
                 .keyboardShortcut("8", modifiers: [.command, .shift])
                 Button(now.formatted(date: .numeric, time: .omitted)) {
-                    store.editorController.insertSnippet(Date().formatted(date: .numeric, time: .omitted))
+                    targetSession.editorController.insertSnippet(Date().formatted(date: .numeric, time: .omitted))
                 }
                 .keyboardShortcut("9", modifiers: [.command, .shift])
                 Button(now.formatted(date: .omitted, time: .shortened)) {
-                    store.editorController.insertSnippet(Date().formatted(date: .omitted, time: .shortened))
+                    targetSession.editorController.insertSnippet(Date().formatted(date: .omitted, time: .shortened))
                 }
                 .keyboardShortcut("0", modifiers: [.command, .shift])
             }
@@ -766,22 +824,36 @@ struct EngramApp: App {
         }
 
         CommandMenu("Note") {
-            let isPinned = store.activeNote?.pinned == true
+            let isPinned = activeNote?.pinned == true
             Button(isPinned ? "Unpin" : "Pin") {
-                if let id = store.activeNote?.id {
+                if let id = targetSession.note?.id {
                     Task { await store.togglePin(noteIDs: [id]) }
                 }
             }
             .keyboardShortcut("p", modifiers: [.command, .shift])
-            .disabled(store.activeNote == nil)
+            .disabled(activeNote == nil)
+
+            if let note = activeNote {
+                if note.locked {
+                    if activeSession.isUnlockedLockedNote {
+                        Button("Lock All") {
+                            Task { await store.lockSessionNow() }
+                        }
+                    }
+                } else {
+                    Button("Lock") {
+                        Task { await store.lockNote(id: note.id) }
+                    }
+                }
+            }
 
             Button("Move to Trash") {
-                if let id = store.activeNote?.id {
+                if let id = targetSession.note?.id {
                     Task { await store.setTrashed(noteIDs: [id], trashed: true) }
                 }
             }
             .keyboardShortcut(.delete, modifiers: .command)
-            .disabled(store.activeNote == nil)
+            .disabled(activeNote == nil)
         }
 
         CommandGroup(after: .windowArrangement) {
@@ -823,23 +895,23 @@ struct EngramApp: App {
     // MARK: - Export, Copy As & Print Helpers
 
     @MainActor
-    private func copyActiveNote(as fmt: CopyAsFormat) {
-        guard let note = store.activeNote else { return }
+    private func copyNote(in session: EditorSession, as fmt: CopyAsFormat) {
+        guard let note = session.note else { return }
         var effective = note
         if note.locked {
-            guard store.primarySession.isUnlockedLockedNote else { return }
-            effective.body = store.primarySession.currentBody
+            guard session.isUnlockedLockedNote else { return }
+            effective.body = session.currentBody
         }
-        let atts = store.primarySession.attachments
+        let atts = session.attachments
         let theme = preferences.activeTheme(for: .light)
         EngramClipboardExporter.copyAs(format: fmt, note: effective, attachments: atts, blobStore: store.engine.blobStore, theme: theme)
     }
 
     @MainActor
-    private func printActiveNote() {
-        guard let note = store.activeNote else { return }
-        let bodyOverride = note.locked ? store.primarySession.currentBody : nil
-        let atts = store.primarySession.attachments
+    private func printNote(in session: EditorSession) {
+        guard let note = session.note else { return }
+        let bodyOverride = note.locked ? session.currentBody : nil
+        let atts = session.attachments
         let theme = preferences.activeTheme(for: .light)
         Task {
             do {
@@ -879,8 +951,8 @@ struct EngramApp: App {
     }
 
     @MainActor
-    private func exportActiveNote(as fmt: ExportFormat) {
-        guard let note = store.activeNote, !note.locked else { return }
+    private func exportNote(in session: EditorSession, as fmt: ExportFormat) {
+        guard let note = session.note, !note.locked else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(ExportEngine.sanitizeFilename(note.displayTitle)).\(fmt.rawValue)"
         guard panel.runModal() == .OK, let dest = panel.url else { return }
@@ -932,12 +1004,7 @@ struct MainWindowRoot: View {
     @Bindable var store: LibraryStore
     @Bindable var preferences: AppPreferences
     let searchFocusToken: Int
-    @Binding var showVersionHistory: Bool
-    @Binding var historyRevisions: [NoteRevision]
     @Binding var showSaveSearchSheet: Bool
-    @Binding var showSketchMenuSheet: Bool
-    @Binding var showAudioMenuSheet: Bool
-    @Binding var isAddingProperty: Bool
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openWindow) private var openWindow
@@ -1007,7 +1074,6 @@ struct MainWindowRoot: View {
                         session: store.primarySession,
                         theme: theme,
                         hasLeadingTrafficLights: preferences.layoutMode == .editorOnly,
-                        isAddingProperty: $isAddingProperty,
                         onOpenInNewWindow: { noteID in
                             openWindow(id: "detached-note", value: noteID)
                         }
@@ -1099,6 +1165,7 @@ struct MainWindowRoot: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .focusedSceneValue(\.activeEditorSession, store.primarySession)
         .userActivity(EngramHandoff.viewNoteActivityType, isActive: store.activeNote != nil) { activity in
             if let note = store.activeNote {
                 activity.title = note.displayTitle
@@ -1114,24 +1181,6 @@ struct MainWindowRoot: View {
         }
         .sheet(isPresented: $store.showUnlockForLock) {
             LockUnlockSheet(store: store)
-        }
-        .sheet(isPresented: $showVersionHistory) {
-            if let note = store.activeNote {
-                VersionHistorySheet(
-                    noteTitle: note.displayTitle,
-                    currentBody: store.primarySession.currentBody,
-                    revisions: historyRevisions,
-                    theme: theme,
-                    loadRevisionBody: { revID in
-                        await store.fetchRevisionBody(id: revID)
-                    },
-                    onRestore: { revID in
-                        showVersionHistory = false
-                        Task { await store.restoreRevision(id: revID) }
-                    },
-                    onDismiss: { showVersionHistory = false }
-                )
-            }
         }
         .sheet(isPresented: $showSaveSearchSheet) {
             VStack(alignment: .leading, spacing: 12) {
@@ -1153,27 +1202,6 @@ struct MainWindowRoot: View {
             }
             .padding(20)
             .frame(width: 300)
-        }
-        .sheet(isPresented: $showSketchMenuSheet) {
-            SketchCanvasSheet(
-                initialDocument: SketchDocument(),
-                theme: theme,
-                onSave: { doc, _ in
-                    showSketchMenuSheet = false
-                    Task { await store.primarySession.attachSketch(doc) }
-                },
-                onCancel: { showSketchMenuSheet = false }
-            )
-        }
-        .sheet(isPresented: $showAudioMenuSheet) {
-            AudioRecorderSheet(
-                theme: theme,
-                onComplete: { data, transcript in
-                    showAudioMenuSheet = false
-                    Task { await store.primarySession.attachAudioData(data, transcript: transcript) }
-                },
-                onCancel: { showAudioMenuSheet = false }
-            )
         }
         .animation(.easeOut(duration: 0.14), value: store.showQuickOpen)
         .animation(.easeOut(duration: 0.16), value: store.toast?.id)
@@ -1267,6 +1295,7 @@ struct DetachedNoteWindowView: View {
         }
         .background(theme.editorBgColor)
         .preferredColorScheme(theme.isDark ? .dark : .light)
+        .focusedSceneValue(\.activeEditorSession, session)
         .navigationTitle(session?.note?.displayTitle ?? "")
         .task {
             let s = store.makeDetachedSession(noteID: noteID)

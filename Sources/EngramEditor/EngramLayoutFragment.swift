@@ -33,6 +33,7 @@ public struct ParagraphDecoration: Sendable, Equatable {
     public var highlightLocalRanges: [(NSRange, HighlightColor)] = []
     public var searchMatchLocalRanges: [NSRange] = []
     public var fragmentIndent: CGFloat = 0
+    public var containerLeftInset: CGFloat = 44
     public var isRevealed: Bool = false
     public var hideMarkup: Bool = true
 
@@ -51,6 +52,7 @@ public struct ParagraphDecoration: Sendable, Equatable {
             && lhs.foldControl?.key == rhs.foldControl?.key
             && lhs.foldControl?.isFolded == rhs.foldControl?.isFolded
             && lhs.fragmentIndent == rhs.fragmentIndent
+            && lhs.containerLeftInset == rhs.containerLeftInset
             && lhs.isRevealed == rhs.isRevealed
             && lhs.hideMarkup == rhs.hideMarkup
     }
@@ -238,14 +240,22 @@ public final class EngramLayoutFragment: NSTextLayoutFragment {
         #endif
     }
 
+    private func headingBadgeOriginX(columnLeft: CGFloat) -> CGFloat {
+        // Keep the badge at least 4pt inside the left edge of the text view's viewport so H1/H2/H3
+        // badges are never clipped on narrow iPhone screens while remaining left of the text column.
+        let minBadgeX = columnLeft - max(0, decoration.containerLeftInset - 4)
+        return max(minBadgeX, columnLeft - 30)
+    }
+
     public func headingBadgeRect(inFragmentOrigin origin: CGPoint) -> CGRect? {
         guard decoration.headingBadge != nil else { return nil }
         let columnLeft = origin.x - decoration.fragmentIndent
         let cy = firstLineGlyphCenterY(at: origin)
+        let badgeX = headingBadgeOriginX(columnLeft: columnLeft)
         #if os(iOS)
-        return CGRect(x: columnLeft - 40, y: cy - 16, width: 38, height: 32)
+        return CGRect(x: badgeX - 6, y: cy - 16, width: 34, height: 32)
         #else
-        return CGRect(x: columnLeft - 36, y: cy - 10, width: 30, height: 20)
+        return CGRect(x: badgeX - 4, y: cy - 10, width: 30, height: 20)
         #endif
     }
 
@@ -454,7 +464,7 @@ public final class EngramLayoutFragment: NSTextLayoutFragment {
         let dim = PlatformColor.fromHex(theme.palette.dimText)
         let badgeW: CGFloat = 22
         let badgeH: CGFloat = 15
-        let badgeX = columnLeft - 30
+        let badgeX = headingBadgeOriginX(columnLeft: columnLeft)
         let badgeY = centerY - badgeH * 0.5
         let badgeRect = CGRect(x: badgeX, y: badgeY, width: badgeW, height: badgeH)
 
@@ -518,7 +528,8 @@ public final class EngramLayoutFragment: NSTextLayoutFragment {
             context.addPath(path)
             context.fillPath()
 
-            context.setStrokeColor(PlatformColor.white.cgColor)
+            let checkmarkColor = PlatformColor.contrastingInk(forBackgroundHex: theme.palette.accent)
+            context.setStrokeColor(checkmarkColor.cgColor)
             context.setLineWidth(1.75)
             context.setLineCap(.round)
             context.setLineJoin(.round)

@@ -68,6 +68,8 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
     private var previousFoldSectionRanges: [NSRange] = []
     private var isProgrammaticUpdate = false
     private var accessoryToolbarView: UIView?
+    private weak var accessoryTopBorder: UIView?
+    private weak var accessorySeparator: UIView?
     private var interactiveTapGesture: UITapGestureRecognizer?
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
 
@@ -138,6 +140,31 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         applyEditorSettings()
     }
 
+    public override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            contentDelegate.isEditorFocused = true
+            contentDelegate.activeSelection = selectedRange
+            if !isProgrammaticUpdate {
+                contentDelegate.recomputeHiddenTableFollowers(text: text ?? "", doc: contentDelegate.parsedDocument)
+                refreshDisplayAttributes()
+            }
+        }
+        return ok
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            contentDelegate.isEditorFocused = false
+            if !isProgrammaticUpdate {
+                contentDelegate.recomputeHiddenTableFollowers(text: text ?? "", doc: contentDelegate.parsedDocument)
+                refreshDisplayAttributes()
+            }
+        }
+        return ok
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
         updateCenteredInsets()
@@ -147,11 +174,16 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         let w = bounds.width
         guard w > 0 else { return }
         let maxW = CGFloat(typography.maxLineWidth)
-        let horizontal = max(w > 540 ? 44 : 20, floor((w - maxW) / 2))
+        let horizontal = max(w > 540 ? 44 : 34, floor((w - maxW) / 2))
         let bottomPad: CGFloat = max(140, bounds.height * 0.35)
         let desired = UIEdgeInsets(top: 18, left: horizontal, bottom: bottomPad, right: horizontal)
+        let leftInsetChanged = abs(contentDelegate.containerLeftInset - horizontal) > 1
+        contentDelegate.containerLeftInset = horizontal
         if abs(textContainerInset.left - desired.left) > 1 || abs(textContainerInset.bottom - desired.bottom) > 20 {
             textContainerInset = desired
+            if leftInsetChanged {
+                refreshDisplayAttributes()
+            }
         }
     }
 
@@ -170,6 +202,9 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         bar.overrideUserInterfaceStyle = theme.isDark ? .dark : .light
         bar.backgroundColor = UIColor.fromHex(theme.palette.listBg)
         bar.tintColor = UIColor.fromHex(theme.palette.text)
+        let hairline = UIColor.fromHex(theme.palette.hairline)
+        accessoryTopBorder?.backgroundColor = hairline
+        accessorySeparator?.backgroundColor = hairline
     }
 
     private func applyEditorSettings() {
@@ -198,6 +233,26 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         let priorSelection = selectedRange
         let priorOffset = contentOffset
 
+        let newLen = (newText as NSString).length
+        let targetSel: NSRange
+        if resetUndo {
+            undoManager?.removeAllActions()
+            if isFirstResponder {
+                resignFirstResponder()
+            }
+            targetSel = NSRange(location: 0, length: 0)
+        } else {
+            let loc = min(max(0, priorSelection.location), newLen)
+            let len = min(max(0, priorSelection.length), newLen - loc)
+            targetSel = NSRange(location: loc, length: len)
+        }
+
+        // Update focus & selection BEFORE rebuilding document index so hidden frontmatter/tables
+        // are never evaluated against the previous note's selection.
+        contentDelegate.isEditorFocused = resetUndo ? false : isFirstResponder
+        contentDelegate.activeSelection = targetSel
+        previousRevealedRange = targetSel
+
         contentDelegate.clearAttachmentCache()
         contentDelegate.foldedKeys = foldedKeys
         contentDelegate.rebuildDocumentIndex(from: newText)
@@ -208,21 +263,12 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         textContentStorage?.textStorage?.setAttributedString(NSAttributedString(string: newText, attributes: attrs))
         typingAttributes = attrs
 
-        let newLen = (newText as NSString).length
-        let targetSel: NSRange
-        if resetUndo {
-            undoManager?.removeAllActions()
-            targetSel = NSRange(location: 0, length: 0)
-        } else {
-            let loc = min(max(0, priorSelection.location), newLen)
-            let len = min(max(0, priorSelection.length), newLen - loc)
-            targetSel = NSRange(location: loc, length: len)
-        }
         selectedRange = targetSel
-        contentDelegate.activeSelection = targetSel
         refreshDisplayAttributes()
         updateCenteredInsets()
-        if !resetUndo {
+        if resetUndo {
+            setContentOffset(CGPoint(x: 0, y: -adjustedContentInset.top), animated: false)
+        } else {
             setContentOffset(priorOffset, animated: false)
         }
         updateActiveHeading(at: targetSel.location)
@@ -476,15 +522,15 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         let oldMultiline = previousMultilineRanges
         let oldFolds = previousFoldSectionRanges
 
+        let sel = selectedRange
+        contentDelegate.activeSelection = sel
+        previousRevealedRange = sel
+
         contentDelegate.rebuildDocumentIndex(from: currentText)
         let newMultiline = contentDelegate.multilineBlockSpans.map(\.range)
         let newFolds = contentDelegate.parsedDocument.foldableSections.map(\.headerLineRange)
         previousMultilineRanges = newMultiline
         previousFoldSectionRanges = newFolds
-
-        let sel = selectedRange
-        contentDelegate.activeSelection = sel
-        previousRevealedRange = sel
 
         let structuralChange = (oldMultiline.count != newMultiline.count)
             || (oldFolds.count != newFolds.count)
@@ -521,6 +567,10 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
             return
         }
 
+        if window != nil {
+            contentDelegate.isEditorFocused = isFirstResponder
+        }
+
         let hiddenChanged = contentDelegate.recomputeHiddenTableFollowers(text: currentText, doc: contentDelegate.parsedDocument)
         let blocking = contentDelegate.foldKeysContaining(location: sel.location)
         if !blocking.isEmpty {
@@ -532,19 +582,24 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
             refreshDisplayAttributes()
         } else if hiddenChanged {
             refreshDisplayAttributes()
-        } else if typography.markupMode == .hide {
+        } else {
             let ns = currentText as NSString
             let maxLen = ns.length
             if maxLen > 0 {
                 let oldC = NSRange(location: min(previousRevealedRange.location, maxLen), length: min(previousRevealedRange.length, max(0, maxLen - min(previousRevealedRange.location, maxLen))))
                 let newC = NSRange(location: min(sel.location, maxLen), length: min(sel.length, max(0, maxLen - min(sel.location, maxLen))))
-                var dirty = NSUnionRange(ns.lineRange(for: oldC), ns.lineRange(for: newC))
-                for span in contentDelegate.multilineBlockSpans {
-                    if NSIntersectionRange(span.range, dirty).length > 0 {
-                        dirty = NSUnionRange(dirty, span.range)
+                let oldLine = ns.lineRange(for: oldC)
+                let newLine = ns.lineRange(for: newC)
+                let touchesEmptyLine = (oldLine.length <= 1) || (newLine.length <= 1)
+                if typography.markupMode == .hide || touchesEmptyLine {
+                    var dirty = NSUnionRange(oldLine, newLine)
+                    for span in contentDelegate.multilineBlockSpans {
+                        if NSIntersectionRange(span.range, dirty).length > 0 {
+                            dirty = NSUnionRange(dirty, span.range)
+                        }
                     }
+                    refreshDisplayAttributes(in: dirty)
                 }
-                refreshDisplayAttributes(in: dirty)
             }
         }
 
@@ -602,7 +657,13 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         if let hashIdx = prefix.lastIndex(of: "#") {
             let before = hashIdx > prefix.startIndex ? prefix[prefix.index(before: hashIdx)] : " "
             let after = String(prefix[prefix.index(after: hashIdx)...])
-            if (before == " " || before == "\t" || hashIdx == prefix.startIndex) && !after.contains(" ") && !after.hasPrefix("#") {
+            let isValidTagBoundary = (before == " " || before == "\t" || hashIdx == prefix.startIndex)
+            let isHeadingPrefix = hashIdx == prefix.startIndex && (after.isEmpty || after.first?.isWhitespace == true)
+            if isValidTagBoundary
+                && !isHeadingPrefix
+                && !after.isEmpty
+                && !after.contains(where: \.isWhitespace)
+                && !after.hasPrefix("#") {
                 let startOffset = lineRange.location + (String(prefix[..<hashIdx]) as NSString).length
                 let replaceRange = NSRange(location: startOffset, length: sel.location - startOffset)
                 onAutocompleteChanged?(AutocompleteTrigger(kind: .tag, query: after, replaceRange: replaceRange, screenRect: .zero))
@@ -813,6 +874,7 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         topBorder.backgroundColor = UIColor.fromHex(theme.palette.hairline)
         topBorder.translatesAutoresizingMaskIntoConstraints = false
         bar.addSubview(topBorder)
+        accessoryTopBorder = topBorder
 
         let scroll = UIScrollView()
         scroll.showsHorizontalScrollIndicator = false
@@ -909,6 +971,7 @@ public final class EngramUITextView: UITextView, UITextViewDelegate, UIGestureRe
         let sep = UIView()
         sep.backgroundColor = UIColor.fromHex(theme.palette.hairline)
         sep.translatesAutoresizingMaskIntoConstraints = false
+        accessorySeparator = sep
 
         bar.addSubview(scroll)
         bar.addSubview(sep)
@@ -1146,7 +1209,12 @@ public final class EngramEditorController {
     }
 
     public func focusEditor() {
-        textView?.becomeFirstResponder()
+        guard let tv = textView else { return }
+        if tv.becomeFirstResponder(), !tv.contentDelegate.isEditorFocused {
+            tv.contentDelegate.isEditorFocused = true
+            tv.contentDelegate.recomputeHiddenTableFollowers(text: tv.text ?? "", doc: tv.contentDelegate.parsedDocument)
+            tv.refreshDisplayAttributes()
+        }
     }
 }
 #endif

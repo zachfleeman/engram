@@ -199,7 +199,9 @@ struct SettingsView: View {
                 onToggleFold: { _, _ in },
                 onAutocompleteChanged: { _ in }
             )
-            .frame(height: 158)
+            .frame(height: 228)
+            .scrollDisabled(true)
+            .allowsHitTesting(false)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -208,6 +210,12 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.top, 16)
             .padding(.bottom, 6)
+            .onAppear {
+                configurePreviewScrollView()
+            }
+            .onChange(of: draftTypography) { _, _ in
+                configurePreviewScrollView()
+            }
 
             Form {
                 Section("Typeface") {
@@ -372,6 +380,18 @@ struct SettingsView: View {
         return t
     }
 
+    private func configurePreviewScrollView() {
+        guard let tv = previewController.textView else { return }
+        tv.isSelectable = false
+        if let sv = tv.enclosingScrollView {
+            sv.hasVerticalScroller = false
+            sv.hasHorizontalScroller = false
+            sv.verticalScrollElasticity = .none
+            sv.contentView.scroll(to: .zero)
+            sv.reflectScrolledClipView(sv.contentView)
+        }
+    }
+
     private func roundedBinding(
         get: @escaping () -> Double,
         set: @escaping (Double) -> Void,
@@ -394,7 +414,12 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Toggle("Match system appearance", isOn: $preferences.followSystemAppearance)
+                Toggle("Match system appearance", isOn: Binding(
+                    get: { preferences.followSystemAppearance },
+                    set: { newValue in
+                        preferences.setFollowSystemAppearance(newValue, currentColorScheme: systemColorScheme)
+                    }
+                ))
                 Spacer()
                 if preferences.customThemesDirectory != nil {
                     Button("Themes Folder…") {
