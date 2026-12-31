@@ -92,12 +92,31 @@ public struct PasswordStrength: Sendable, Equatable {
 public enum VaultCrypto {
     public static let defaultIterations: UInt32 = 600_000
     public static let fastTestIterations: UInt32 = 10_000
+    public static let minAllowedIterations: UInt32 = 10_000
+    public static let maxAllowedIterations: UInt32 = 5_000_000
     private static let verifierPlaintext = Data("engram-vault-verifier-v1".utf8)
+
+    /// Validates that a sync/record identifier is safe for filenames and URLs (no `/`, `\`, `..`, or control chars).
+    public static func isValidSyncIdentifier(_ id: String) -> Bool {
+        guard !id.isEmpty, id.count <= 128, id != ".", id != ".." else { return false }
+        for scalar in id.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A)   // A-Z
+                || (v >= 0x61 && v <= 0x7A)   // a-z
+                || v == 0x2D || v == 0x5F || v == 0x2E // - _ .
+            if !ok { return false }
+        }
+        return !id.contains("..")
+    }
 
     public static func randomBytes(_ count: Int) -> Data {
         #if canImport(Security)
         var buf = [UInt8](repeating: 0, count: count)
-        _ = SecRandomCopyBytes(kSecRandomDefault, count, &buf)
+        if count > 0 {
+            let rc = SecRandomCopyBytes(kSecRandomDefault, count, &buf)
+            precondition(rc == errSecSuccess, "SecRandomCopyBytes CSPRNG failure: \(rc)")
+        }
         return Data(buf)
         #else
         return LinuxCryptoHelpers.randomBytes(count)
@@ -105,6 +124,9 @@ public enum VaultCrypto {
     }
 
     public static func deriveKEK(password: String, salt: Data, iterations: UInt32 = defaultIterations) throws -> SymmetricKey {
+        guard iterations >= minAllowedIterations, iterations <= maxAllowedIterations else {
+            throw EngramError.invalidPassword
+        }
         #if canImport(CommonCrypto)
         let passData = Data(password.utf8)
         var derived = Data(count: 32)
@@ -137,10 +159,32 @@ public enum VaultCrypto {
 
     public static func parseIterations(from kdfParams: String) -> UInt32 {
         let parts = kdfParams.split(separator: ":")
-        if parts.count == 2, let n = UInt32(parts[1]), n >= 1_000 {
+        if parts.count == 2, let n = UInt32(parts[1]), n >= minAllowedIterations, n <= maxAllowedIterations {
             return n
         }
         return defaultIterations
+    }
+
+    /// Domain-separated 256-bit subkey derivation via HMAC-SHA256 (`HMAC(key, "engram-subkey:" + info + "\x01")`).
+    public static func deriveSubkey(from masterKey: SymmetricKey, info: String) -> SymmetricKey {
+        var msg = Data("engram-subkey:".utf8)
+        msg.append(Data(info.utf8))
+        msg.append(0x01)
+        return SymmetricKey(data: hmacSHA256(key: masterKey, data: msg))
+    }
+
+    public static func hmacSHA256(key: SymmetricKey, data: Data) -> Data {
+        #if canImport(CryptoKit)
+        let mac = HMAC<SHA256>.authenticationCode(for: data, using: key)
+        return Data(mac)
+        #else
+        let rawKey = key.withUnsafeBytes { Data($0) }
+        return LinuxCryptoHelpers.hmacSHA256(key: rawKey, data: data)
+        #endif
+    }
+
+    public static func hmacSHA256Hex(key: SymmetricKey, data: Data) -> String {
+        hmacSHA256(key: key, data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Creates a brand-new VaultKeyRecord wrapping a freshly generated 256-bit Data Key.
@@ -218,9 +262,19 @@ public enum VaultCrypto {
         return sealed.combined
     }
 
+    public static func sealBytes(_ plaintext: Data, using key: SymmetricKey, authenticating aad: Data) throws -> Data {
+        let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: aad)
+        return sealed.combined
+    }
+
     public static func openBytes(_ combined: Data, using key: SymmetricKey) throws -> Data {
         let box = try ChaChaPoly.SealedBox(combined: combined)
         return try ChaChaPoly.open(box, using: key)
+    }
+
+    public static func openBytes(_ combined: Data, using key: SymmetricKey, authenticating aad: Data) throws -> Data {
+        let box = try ChaChaPoly.SealedBox(combined: combined)
+        return try ChaChaPoly.open(box, using: key, authenticating: aad)
     }
 
     public static func sealNotePayload(_ payload: SealedNotePayload, using key: SymmetricKey) throws -> Data {
@@ -312,11 +366,10 @@ public enum BiometricVaultCache {
 
         var attrs = deleteQuery
         attrs[kSecValueData as String] = raw
-        if let accessControl {
-            attrs[kSecAttrAccessControl as String] = accessControl
-        } else {
-            attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        guard let accessControl else {
+            throw EngramError.ioError("Biometric Keychain access control unavailable.")
         }
+        attrs[kSecAttrAccessControl as String] = accessControl
         let status = SecItemAdd(attrs as CFDictionary, nil)
         // Unsigned dev builds lack keychain-access-groups entitlement (-34018); skip caching cleanly
         if status == errSecMissingEntitlement {
@@ -370,7 +423,11 @@ public enum BiometricVaultCache {
 // MARK: - DatabaseWriter & DatabaseReader Vault Extensions
 
 public extension DatabaseWriter {
+    /// Persists a locally created or verified rewrapped `VaultKeyRecord`.
     func saveVaultKey(_ record: VaultKeyRecord) throws {
+        guard VaultCrypto.isValidSyncIdentifier(record.keyID) else {
+            throw EngramError.ioError("Invalid vault key identifier.")
+        }
         try executeAttachmentTransaction { conn in
             if record.isActive {
                 try conn.run("UPDATE vault_keys SET is_active = 0;")
@@ -390,6 +447,46 @@ public extension DatabaseWriter {
                 """,
                 bindings: [
                     .text(record.keyID), .bool(record.isActive), .blob(record.salt),
+                    .text(record.kdfParams), .blob(record.wrappedKey), .blob(record.verifier),
+                    .optionalText(record.hint), .int(record.createdAt), .int(record.modifiedAt)
+                ]
+            )
+        }
+    }
+
+    /// Safely imports a `VaultKeyRecord` from sync or backup without ever overwriting an existing local key
+    /// for the same `keyID` (prevents malicious servers/peers/old backups from corrupting wrapped keys).
+    func saveRemoteVaultKey(_ record: VaultKeyRecord) throws {
+        guard VaultCrypto.isValidSyncIdentifier(record.keyID) else { return }
+        let iters = VaultCrypto.parseIterations(from: record.kdfParams)
+        guard iters >= VaultCrypto.minAllowedIterations,
+              iters <= VaultCrypto.maxAllowedIterations,
+              record.salt.count >= 16,
+              record.wrappedKey.count >= 28,
+              record.verifier.count >= 28 else {
+            return
+        }
+        try executeAttachmentTransaction { conn in
+            let exists: Int = try conn.queryOne(
+                "SELECT COUNT(*) FROM vault_keys WHERE key_id = ?;",
+                bindings: [.text(record.keyID)],
+                map: { $0.int(0) }
+            ) ?? 0
+            guard exists == 0 else { return }
+
+            let hasActive: Int = try conn.queryOne(
+                "SELECT COUNT(*) FROM vault_keys WHERE is_active = 1;",
+                map: { $0.int(0) }
+            ) ?? 0
+            let markActive = record.isActive && hasActive == 0
+
+            try conn.run(
+                """
+                INSERT INTO vault_keys(key_id, is_active, salt, kdf_params, wrapped_key, verifier, hint, created_at, modified_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                bindings: [
+                    .text(record.keyID), .bool(markActive), .blob(record.salt),
                     .text(record.kdfParams), .blob(record.wrappedKey), .blob(record.verifier),
                     .optionalText(record.hint), .int(record.createdAt), .int(record.modifiedAt)
                 ]
@@ -508,6 +605,15 @@ public extension DatabaseWriter {
             try conn.run("DELETE FROM note_links WHERE source_id = ?;", bindings: [.text(id)])
             try conn.run("DELETE FROM note_aliases WHERE note_id = ?;", bindings: [.text(id)])
             try conn.run("DELETE FROM note_properties WHERE note_id = ?;", bindings: [.text(id)])
+            // Scrub pre-lock plaintext snapshots from sync_base and vault_files
+            try conn.run(
+                "UPDATE sync_base SET base_body = NULL, base_meta = NULL WHERE entity_kind = 'note' AND entity_id = ?;",
+                bindings: [.text(id)]
+            )
+            try conn.run(
+                "UPDATE vault_files SET base_body = NULL WHERE note_id = ?;",
+                bindings: [.text(id)]
+            )
 
             try conn.run(
                 """
@@ -520,7 +626,11 @@ public extension DatabaseWriter {
                 """,
                 bindings: [.blob(cipher), .text(keyID), .int(nowMs), .text(id)]
             )
-            try conn.run("INSERT INTO notes_fts(notes_fts) VALUES('optimize');")
+            if SQLiteConnection.sqliteVersionNumber < 3_042_000 {
+                try conn.run("INSERT INTO notes_fts(notes_fts) VALUES('rebuild');")
+            } else {
+                try conn.run("INSERT INTO notes_fts(notes_fts) VALUES('optimize');")
+            }
             if scrubbedOCR {
                 try conn.run("INSERT INTO blob_fts(blob_fts) VALUES('optimize');")
             }

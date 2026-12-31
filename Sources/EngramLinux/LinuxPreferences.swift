@@ -53,6 +53,7 @@ struct LinuxPreferences: Codable, Equatable {
     var webDAVUsername: String = ""
     var webDAVPassword: String = ""
     var webDAVEncryptionPassphrase: String = ""
+    var webDAVConnected: Bool = false
     var linkedVaultPath: String? = nil
     var folderSyncPath: String? = nil
     var autoLockMinutes: Int = 15
@@ -80,7 +81,7 @@ struct LinuxPreferences: Codable, Equatable {
         switch syncMode {
         case .none: return false
         case .icloud: return hasICloudCredentials
-        case .webdav: return hasWebDAVURL
+        case .webdav: return hasWebDAVURL && webDAVConnected
         case .linkedFolder: return !(linkedVaultPath ?? "").isEmpty
         case .folderSync: return !(folderSyncPath ?? "").isEmpty
         }
@@ -92,7 +93,7 @@ struct LinuxPreferences: Codable, Equatable {
         case lightThemeID, darkThemeID, typography, sortOrder, listDensity, showTagsInList
         case layoutMode, syncMode
         case cloudKitAPIToken, cloudKitWebAuthToken, cloudKitEnvironment
-        case webDAVServerURL, webDAVUsername, webDAVPassword, webDAVEncryptionPassphrase
+        case webDAVServerURL, webDAVUsername, webDAVPassword, webDAVEncryptionPassphrase, webDAVConnected
         case linkedVaultPath, folderSyncPath, autoLockMinutes, lastNoteID
         case windowWidth, windowHeight, sidebarWidth, noteListWidth
     }
@@ -119,6 +120,7 @@ struct LinuxPreferences: Codable, Equatable {
         webDAVUsername = (try? c.decodeIfPresent(String.self, forKey: .webDAVUsername)) ?? ""
         webDAVPassword = (try? c.decodeIfPresent(String.self, forKey: .webDAVPassword)) ?? ""
         webDAVEncryptionPassphrase = (try? c.decodeIfPresent(String.self, forKey: .webDAVEncryptionPassphrase)) ?? ""
+        webDAVConnected = (try? c.decodeIfPresent(Bool.self, forKey: .webDAVConnected)) ?? !webDAVServerURL.isEmpty
         linkedVaultPath = try? c.decodeIfPresent(String.self, forKey: .linkedVaultPath)
         folderSyncPath = try? c.decodeIfPresent(String.self, forKey: .folderSyncPath)
         autoLockMinutes = (try? c.decodeIfPresent(Int.self, forKey: .autoLockMinutes)) ?? def.autoLockMinutes
@@ -161,6 +163,7 @@ struct LinuxPreferences: Codable, Equatable {
         try c.encode(webDAVUsername, forKey: .webDAVUsername)
         try c.encode(webDAVPassword, forKey: .webDAVPassword)
         try c.encode(webDAVEncryptionPassphrase, forKey: .webDAVEncryptionPassphrase)
+        try c.encode(webDAVConnected, forKey: .webDAVConnected)
         try c.encodeIfPresent(linkedVaultPath, forKey: .linkedVaultPath)
         try c.encodeIfPresent(folderSyncPath, forKey: .folderSyncPath)
         try c.encode(autoLockMinutes, forKey: .autoLockMinutes)
@@ -233,19 +236,22 @@ struct LinuxPreferences: Codable, Equatable {
         return prefs
     }
 
-    func save() {
+    func save(clearEmptySecrets: Bool = false) {
         let url = Self.configFileURL()
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
 
         // Persist sensitive tokens/passwords in the Linux system keyring whenever available,
         // avoiding plaintext secrets on disk in preferences.json.
+        // Only clear keyring entries on explicit user action (Sign Out / Save & Connect),
+        // never as a side-effect of routine UI preference saves when the keyring may be locked.
         var diskCopy = self
         if let token = cloudKitWebAuthToken, !token.isEmpty {
             if LinuxSecretStore.store(account: LinuxSecretStore.cloudKitWebAuthAccount, label: "Engram iCloud Session", secret: token) {
                 diskCopy.cloudKitWebAuthToken = nil
             }
-        } else {
+        } else if clearEmptySecrets {
             LinuxSecretStore.clear(account: LinuxSecretStore.cloudKitWebAuthAccount)
         }
 
@@ -253,7 +259,7 @@ struct LinuxPreferences: Codable, Equatable {
             if LinuxSecretStore.store(account: LinuxSecretStore.webDAVPasswordAccount, label: "Engram WebDAV Password", secret: webDAVPassword) {
                 diskCopy.webDAVPassword = ""
             }
-        } else {
+        } else if clearEmptySecrets {
             LinuxSecretStore.clear(account: LinuxSecretStore.webDAVPasswordAccount)
         }
 
@@ -261,7 +267,7 @@ struct LinuxPreferences: Codable, Equatable {
             if LinuxSecretStore.store(account: LinuxSecretStore.webDAVPassphraseAccount, label: "Engram WebDAV Encryption Passphrase", secret: webDAVEncryptionPassphrase) {
                 diskCopy.webDAVEncryptionPassphrase = ""
             }
-        } else {
+        } else if clearEmptySecrets {
             LinuxSecretStore.clear(account: LinuxSecretStore.webDAVPassphraseAccount)
         }
 

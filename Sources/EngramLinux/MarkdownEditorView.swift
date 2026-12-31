@@ -25,6 +25,7 @@ final class MarkdownEditorView {
     private var activeNoteID: String? = nil
     private var activeNotePinned: Bool = false
     private var activeNoteReadOnly: Bool = false
+    private var isLockedView: Bool = false
     private var currentText: String = ""
     private var parsedDoc: ParsedDocument = ParsedDocument()
     private var webReady = false
@@ -283,18 +284,27 @@ final class MarkdownEditorView {
         let box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2)!
         engram_widget_set_margins(box, 6, 6, 6, 6)
 
-        let entries: [(String, String, Bool)] = [
-            (activeNotePinned ? "Unpin" : "Pin", "toggle-pin", false),
-            (activeNoteReadOnly ? "✓ Read-Only" : "Read-Only", "toggle-readonly", false),
-            ("Add Property…", "add-property", false),
-            ("Lock / Remove Lock", "toggle-lock", false),
-            ("Duplicate", "duplicate", false),
-            ("Copy Markdown", "copy-md", false),
-            ("Copy HTML", "copy-html", false),
-            ("Export…", "export", false),
-            ("Archive / Unarchive", "toggle-archive", false),
-            ("Move to Trash", "trash", true),
-        ]
+        let entries: [(String, String, Bool)]
+        if isLockedView {
+            entries = [
+                (activeNotePinned ? "Unpin" : "Pin", "toggle-pin", false),
+                ("Archive / Unarchive", "toggle-archive", false),
+                ("Move to Trash", "trash", true),
+            ]
+        } else {
+            entries = [
+                (activeNotePinned ? "Unpin" : "Pin", "toggle-pin", false),
+                (activeNoteReadOnly ? "✓ Read-Only" : "Read-Only", "toggle-readonly", false),
+                ("Add Property…", "add-property", false),
+                ("Lock / Remove Lock", "toggle-lock", false),
+                ("Duplicate", "duplicate", false),
+                ("Copy Markdown", "copy-md", false),
+                ("Copy HTML", "copy-html", false),
+                ("Export…", "export", false),
+                ("Archive / Unarchive", "toggle-archive", false),
+                ("Move to Trash", "trash", true),
+            ]
+        }
         for (title, id, destructive) in entries {
             let btn = gtk_button_new_with_label(title)!
             gtk_widget_add_css_class(btn, "flat")
@@ -353,7 +363,8 @@ final class MarkdownEditorView {
             }
 
         case "bodyChanged":
-            guard let noteId = obj["noteId"] as? String,
+            guard !isLockedView,
+                  let noteId = obj["noteId"] as? String,
                   let body = obj["body"] as? String,
                   noteId == activeNoteID else { return }
             currentText = body
@@ -443,8 +454,13 @@ final class MarkdownEditorView {
 
     func showEmptyState() {
         activeNoteID = nil
+        isLockedView = false
+        pendingLoadPayload = nil
         currentText = ""
         parsedDoc = ParsedDocument()
+        if webReady {
+            engram_webkit_eval_js(webView, "window.engram && window.engram.clearDocument();")
+        }
         gtk_stack_set_visible_child_name(engram_as_stack(contentStack), "empty")
         gtk_widget_set_sensitive(formatMenuButton, 0)
         gtk_widget_set_sensitive(infoButton, 0)
@@ -453,8 +469,14 @@ final class MarkdownEditorView {
 
     func showLockedState(noteID: String, hint: String?, error: String? = nil) {
         activeNoteID = noteID
+        isLockedView = true
+        pendingLoadPayload = nil
         currentText = ""
         parsedDoc = ParsedDocument()
+        if webReady {
+            engram_webkit_eval_js(webView, "window.engram && window.engram.clearDocument();")
+        }
+        rebuildMoreMenuPopover()
         gtk_editable_set_text(engram_as_editable(lockPasswordEntry), "")
         if let hint, !hint.isEmpty {
             gtk_label_set_text(engram_as_label(lockHintLabel), "Hint: \(hint)")
@@ -479,6 +501,7 @@ final class MarkdownEditorView {
         activeNoteID = id
         activeNotePinned = pinned
         activeNoteReadOnly = readOnly
+        isLockedView = false
         currentText = body
         parsedDoc = MarkdownParser().parse(body)
         rebuildMoreMenuPopover()
@@ -512,12 +535,12 @@ final class MarkdownEditorView {
     }
 
     func sendFormatCommand(_ cmd: String) {
-        guard webReady, let jsArg = jsonLiteral(cmd) else { return }
+        guard webReady, !isLockedView, let jsArg = jsonLiteral(cmd) else { return }
         engram_webkit_eval_js(webView, "window.engram && window.engram.applyFormat(\(jsArg));")
     }
 
     func flushPendingSave() {
-        guard webReady else { return }
+        guard webReady, !isLockedView else { return }
         engram_webkit_eval_js(webView, "window.engram && window.engram.flushNow();")
     }
 

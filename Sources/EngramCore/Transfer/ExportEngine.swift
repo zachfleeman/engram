@@ -117,6 +117,7 @@ public enum ExportEngine {
         <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';">
         <title>\(escapeHTML(note.displayTitle))</title>
         <style>
         \(css)
@@ -309,10 +310,15 @@ public enum ExportEngine {
         if !attachments.isEmpty {
             let assetsDir = bundleURL.appendingPathComponent("assets", isDirectory: true)
             try fm.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+            let resolvedAssets = assetsDir.resolvingSymlinksInPath().path
+            let assetsPrefix = resolvedAssets.hasSuffix("/") ? resolvedAssets : resolvedAssets + "/"
             for att in attachments {
+                let safeName = BlobStore.sanitizeFilename(att.filename)
+                let dest = assetsDir.appendingPathComponent(safeName).standardizedFileURL
+                guard dest.path.hasPrefix(assetsPrefix) else { continue }
                 if let data = try? blobStore.read(hash: att.blobHash) {
-                    try data.write(to: assetsDir.appendingPathComponent(att.filename), options: [.atomic])
-                    md = md.replacingOccurrences(of: "(\(att.filename))", with: "(assets/\(att.filename))")
+                    try data.write(to: dest, options: [.atomic])
+                    md = md.replacingOccurrences(of: "(\(att.filename))", with: "(assets/\(safeName))")
                 }
             }
         }
@@ -329,6 +335,8 @@ public enum ExportEngine {
     ) async throws -> Int {
         let fm = FileManager.default
         try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+        let resolvedDest = destinationDir.resolvingSymlinksInPath().path
+        let destPrefix = resolvedDest.hasSuffix("/") ? resolvedDest : resolvedDest + "/"
 
         let section: LibrarySection = tagPrefix.map { .tag($0) } ?? .notes
         let summaries = try await engine.reader.listNotes(section: section)
@@ -347,6 +355,10 @@ public enum ExportEngine {
                 for comp in firstTag.split(separator: "/") {
                     targetFolder = targetFolder.appendingPathComponent(sanitizeFilename(String(comp)), isDirectory: true)
                 }
+            }
+            let standardizedTarget = targetFolder.standardizedFileURL.path
+            guard standardizedTarget == resolvedDest || standardizedTarget.hasPrefix(destPrefix) else {
+                throw EngramError.ioError("Refused export destination outside target directory.")
             }
             try fm.createDirectory(at: targetFolder, withIntermediateDirectories: true)
             let stem = sanitizeFilename(note.displayTitle)
@@ -492,51 +504,229 @@ public enum ExportEngine {
         return out.joined(separator: "\n")
     }
 
+    /// Validates an RFC 6838 MIME type (`type/subtype` with safe token characters only).
+    public static func isSafeMimeType(_ mime: String) -> Bool {
+        let trimmed = mime.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128 else { return false }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+        func isValidToken(_ s: Substring) -> Bool {
+            for scalar in s.unicodeScalars {
+                let v = scalar.value
+                let ok = (v >= 0x30 && v <= 0x39)
+                    || (v >= 0x41 && v <= 0x5A)
+                    || (v >= 0x61 && v <= 0x7A)
+                    || v == 0x2D || v == 0x2E || v == 0x2B || v == 0x5F
+                if !ok { return false }
+            }
+            return true
+        }
+        return isValidToken(parts[0]) && isValidToken(parts[1])
+    }
+
+    /// Strictly allows non-scripting raster image MIME types for inline `data:` URIs.
+    public static func isSafeInlineImageMimeType(_ mime: String) -> Bool {
+        let lower = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isSafeMimeType(lower) else { return false }
+        switch lower {
+        case "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/heic", "image/avif", "image/bmp", "image/tiff":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isSafeHTMLHref(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("mailto:") || lower.hasPrefix("#") {
+            return true
+        }
+        // Reject any other explicit scheme (javascript:, data:, vbscript:, file:, etc.)
+        if let colon = lower.firstIndex(of: ":") {
+            let beforeColon = lower[..<colon]
+            if !beforeColon.contains("/") {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Single-pass recursive-descent inline Markdown -> HTML renderer.
+    /// Prevents stacked-regex attribute breakouts such as `![x]([[a onerror=...]])`.
     private static func renderInlineHTML(
         _ line: String,
         attachments: [AttachmentRecord],
         blobStore: BlobStore?,
         options: ExportOptions
     ) -> String {
-        var s = escapeHTML(line)
-        // Images ![alt](src){width=N}
-        if let regex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)]+)\)(?:\{width=(\d+)\})?"#) {
-            let matches = regex.matches(in: s, range: NSRange(location: 0, length: (s as NSString).length))
-            var ns = s as NSString
-            for m in matches.reversed() {
-                let alt = ns.substring(with: m.range(at: 1))
-                let src = ns.substring(with: m.range(at: 2))
-                let widthAttr = m.range(at: 3).location != NSNotFound ? " width=\"\(ns.substring(with: m.range(at: 3)))\"" : ""
-                var finalSrc = src
-                if options.embedImagesBase64,
-                   let att = attachments.first(where: { $0.filename == src }),
-                   let data = try? blobStore?.read(hash: att.blobHash) {
-                    finalSrc = "data:\(att.mimeType);base64,\(data.base64EncodedString())"
+        var out = ""
+        var i = line.startIndex
+        let end = line.endIndex
+
+        func startsWith(_ token: String, at idx: String.Index) -> Bool {
+            line[idx...].hasPrefix(token)
+        }
+
+        while i < end {
+            let ch = line[i]
+
+            // 1. Inline code `...`
+            if ch == "`" {
+                let after = line.index(after: i)
+                if let close = line[after...].firstIndex(of: "`"), close > after {
+                    out += "<code>\(escapeHTML(String(line[after..<close])))</code>"
+                    i = line.index(after: close)
+                    continue
                 }
-                let tag = "<img src=\"\(finalSrc)\" alt=\"\(alt)\"\(widthAttr)/>"
-                ns = ns.replacingCharacters(in: m.range, with: tag) as NSString
             }
-            s = ns as String
-        }
-        // Wiki links [[Target|Alias]]
-        if options.convertWikiLinksToHTML, let regex = try? NSRegularExpression(pattern: #"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]"#) {
-            let matches = regex.matches(in: s, range: NSRange(location: 0, length: (s as NSString).length))
-            var ns = s as NSString
-            for m in matches.reversed() {
-                let target = ns.substring(with: m.range(at: 1))
-                let label = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : target
-                let href = "\(sanitizeFilename(target)).html"
-                ns = ns.replacingCharacters(in: m.range, with: "<a href=\"\(href)\">\(label)</a>") as NSString
+
+            // 2. Images ![alt](src){width=N}
+            if ch == "!", startsWith("![", at: i) {
+                let altStart = line.index(i, offsetBy: 2)
+                if let altEnd = line[altStart...].firstIndex(of: "]"),
+                   line.index(after: altEnd) < end,
+                   line[line.index(after: altEnd)] == "(" {
+                    let srcStart = line.index(altEnd, offsetBy: 2)
+                    if let srcEnd = line[srcStart...].firstIndex(of: ")") {
+                        let alt = String(line[altStart..<altEnd])
+                        let src = String(line[srcStart..<srcEnd]).trimmingCharacters(in: .whitespaces)
+                        var nextIdx = line.index(after: srcEnd)
+                        var widthAttr = ""
+                        if nextIdx < end, line[nextIdx...].hasPrefix("{width=") {
+                            let wStart = line.index(nextIdx, offsetBy: 7)
+                            if let wEnd = line[wStart...].firstIndex(of: "}") {
+                                let wDigits = String(line[wStart..<wEnd])
+                                if !wDigits.isEmpty, wDigits.allSatisfy(\.isNumber) {
+                                    widthAttr = " width=\"\(wDigits)\""
+                                    nextIdx = line.index(after: wEnd)
+                                }
+                            }
+                        }
+
+                        var finalSrc: String? = nil
+                        if options.embedImagesBase64,
+                           let att = attachments.first(where: { $0.filename == src }),
+                           let data = try? blobStore?.read(hash: att.blobHash) {
+                            let mime = isSafeInlineImageMimeType(att.mimeType)
+                                ? att.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                : (isSafeInlineImageMimeType(BlobStore.mimeType(forFilename: att.filename))
+                                    ? BlobStore.mimeType(forFilename: att.filename)
+                                    : nil)
+                            if let mime {
+                                finalSrc = "data:\(mime);base64,\(data.base64EncodedString())"
+                            }
+                        } else if isSafeHTMLHref(src) {
+                            finalSrc = src
+                        }
+
+                        if let finalSrc {
+                            out += "<img src=\"\(escapeHTML(finalSrc))\" alt=\"\(escapeHTML(alt))\"\(widthAttr)/>"
+                        } else {
+                            out += escapeHTML(String(line[i..<nextIdx]))
+                        }
+                        i = nextIdx
+                        continue
+                    }
+                }
             }
-            s = ns as String
+
+            // 3. Wiki links [[Target|Alias]]
+            if options.convertWikiLinksToHTML, ch == "[", startsWith("[[", at: i) {
+                let innerStart = line.index(i, offsetBy: 2)
+                if let closeRange = line.range(of: "]]", range: innerStart..<end), closeRange.lowerBound > innerStart {
+                    let inner = String(line[innerStart..<closeRange.lowerBound])
+                    let parts = inner.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                    let target = String(parts[0])
+                    let label = parts.count > 1 ? String(parts[1]) : target
+                    let href = "\(sanitizeFilename(target)).html"
+                    out += "<a href=\"\(escapeHTML(href))\">\(escapeHTML(label))</a>"
+                    i = closeRange.upperBound
+                    continue
+                }
+            }
+
+            // 4. Markdown links [label](url)
+            if ch == "[" {
+                let labelStart = line.index(after: i)
+                if let labelEnd = line[labelStart...].firstIndex(of: "]"),
+                   line.index(after: labelEnd) < end,
+                   line[line.index(after: labelEnd)] == "(" {
+                    let urlStart = line.index(labelEnd, offsetBy: 2)
+                    if let urlEnd = line[urlStart...].firstIndex(of: ")") {
+                        let label = String(line[labelStart..<labelEnd])
+                        let url = String(line[urlStart..<urlEnd]).trimmingCharacters(in: .whitespaces)
+                        if isSafeHTMLHref(url) {
+                            out += "<a href=\"\(escapeHTML(url))\">\(escapeHTML(label))</a>"
+                        } else {
+                            out += escapeHTML(label)
+                        }
+                        i = line.index(after: urlEnd)
+                        continue
+                    }
+                }
+            }
+
+            // 5. Bold **...**
+            if ch == "*", startsWith("**", at: i) {
+                let innerStart = line.index(i, offsetBy: 2)
+                if let closeRange = line.range(of: "**", range: innerStart..<end), closeRange.lowerBound > innerStart {
+                    let inner = String(line[innerStart..<closeRange.lowerBound])
+                    out += "<strong>\(renderInlineHTML(inner, attachments: attachments, blobStore: blobStore, options: options))</strong>"
+                    i = closeRange.upperBound
+                    continue
+                }
+            }
+
+            // 6. Italic *...*
+            if ch == "*" {
+                let innerStart = line.index(after: i)
+                if innerStart < end, line[innerStart] != "*",
+                   let close = line[innerStart...].firstIndex(of: "*"), close > innerStart {
+                    let inner = String(line[innerStart..<close])
+                    out += "<em>\(renderInlineHTML(inner, attachments: attachments, blobStore: blobStore, options: options))</em>"
+                    i = line.index(after: close)
+                    continue
+                }
+            }
+
+            // 7. Strikethrough ~~...~~
+            if ch == "~", startsWith("~~", at: i) {
+                let innerStart = line.index(i, offsetBy: 2)
+                if let closeRange = line.range(of: "~~", range: innerStart..<end), closeRange.lowerBound > innerStart {
+                    let inner = String(line[innerStart..<closeRange.lowerBound])
+                    out += "<del>\(renderInlineHTML(inner, attachments: attachments, blobStore: blobStore, options: options))</del>"
+                    i = closeRange.upperBound
+                    continue
+                }
+            }
+
+            // 8. Highlight =={color}text== or ==text==
+            if ch == "=", startsWith("==", at: i) {
+                let innerStart = line.index(i, offsetBy: 2)
+                if let closeRange = line.range(of: "==", range: innerStart..<end), closeRange.lowerBound > innerStart {
+                    var inner = String(line[innerStart..<closeRange.lowerBound])
+                    if inner.hasPrefix("{"), let braceEnd = inner.firstIndex(of: "}") {
+                        let colorName = inner[inner.index(after: inner.startIndex)..<braceEnd]
+                        if ["yellow", "green", "blue", "pink", "violet"].contains(String(colorName)) {
+                            inner = String(inner[inner.index(after: braceEnd)...])
+                        }
+                    }
+                    out += "<mark>\(renderInlineHTML(inner, attachments: attachments, blobStore: blobStore, options: options))</mark>"
+                    i = closeRange.upperBound
+                    continue
+                }
+            }
+
+            out += escapeHTML(String(ch))
+            i = line.index(after: i)
         }
-        // Bold, italic, strike, highlight, inline code
-        s = replaceRegex(s, #"\*\*([^*]+)\*\*"#, "<strong>$1</strong>")
-        s = replaceRegex(s, #"\*([^*]+)\*"#, "<em>$1</em>")
-        s = replaceRegex(s, #"~~([^~]+)~~"#, "<del>$1</del>")
-        s = replaceRegex(s, #"==(?:\{[a-z]+\})?([^=]+)=="#, "<mark>$1</mark>")
-        s = replaceRegex(s, #"`([^`]+)`"#, "<code>$1</code>")
-        return s
+        return out
+    }
+
+    private static func safeCSSColor(_ value: String, fallback: String) -> String {
+        EngramTheme.isValidHexColor(value) ? value : fallback
     }
 
     private static func stylesheet(for options: ExportOptions) -> String {
@@ -558,13 +748,22 @@ public enum ExportEngine {
             """
         case .appTheme:
             let p = options.theme.palette
+            let bg = safeCSSColor(p.editorBg, fallback: "#FFFFFF")
+            let fg = safeCSSColor(p.text, fallback: "#232529")
+            let hd = safeCSSColor(p.heading, fallback: "#1A1A1A")
+            let lnk = safeCSSColor(p.link, fallback: "#D94343")
+            let cBg = safeCSSColor(p.codeBg, fallback: "#F4F5F7")
+            let cFg = safeCSSColor(p.codeFg, fallback: "#232529")
+            let qBar = safeCSSColor(p.quoteBar, fallback: "#D94343")
+            let qTxt = safeCSSColor(p.quoteText, fallback: "#555B66")
+            let hlY = safeCSSColor(p.hlYellow, fallback: "#FFF09A")
             return """
-            body { background: \(p.editorBg); color: \(p.text); font-family: "Inter", -apple-system, sans-serif; font-size: 16px; line-height: 1.6; max-width: 720px; margin: 44px auto; padding: 0 24px; }
-            h1, h2, h3 { color: \(p.heading); } a { color: \(p.link); }
-            code, pre { font-family: "JetBrains Mono", monospace; background: \(p.codeBg); color: \(p.codeFg); border-radius: 5px; }
+            body { background: \(bg); color: \(fg); font-family: "Inter", -apple-system, sans-serif; font-size: 16px; line-height: 1.6; max-width: 720px; margin: 44px auto; padding: 0 24px; }
+            h1, h2, h3 { color: \(hd); } a { color: \(lnk); }
+            code, pre { font-family: "JetBrains Mono", monospace; background: \(cBg); color: \(cFg); border-radius: 5px; }
             pre { padding: 14px; } code { padding: 2px 5px; }
-            blockquote { border-left: 3px solid \(p.quoteBar); color: \(p.quoteText); padding-left: 14px; margin-left: 0; }
-            mark { background: \(p.hlYellow); padding: 1px 3px; border-radius: 3px; }
+            blockquote { border-left: 3px solid \(qBar); color: \(qTxt); padding-left: 14px; margin-left: 0; }
+            mark { background: \(hlY); padding: 1px 3px; border-radius: 3px; }
             """
         case .plain, .modern:
             let accent = options.style == .modern ? "#D94343" : "#333333"
@@ -615,11 +814,19 @@ public enum ExportEngine {
     }
 
     public static func sanitizeFilename(_ name: String) -> String {
-        let cleaned = name
+        var cleaned = name
             .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
             .replacingOccurrences(of: ":", with: "-")
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "Untitled" : String(cleaned.prefix(120))
+        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        while cleaned.hasSuffix(".") { cleaned.removeLast() }
+        cleaned = cleaned.replacingOccurrences(of: "..", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "-" || $0 == "." || $0.isWhitespace }) {
+            return "Untitled"
+        }
+        return String(cleaned.prefix(120))
     }
 }

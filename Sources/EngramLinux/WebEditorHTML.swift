@@ -9,6 +9,7 @@ enum WebEditorHTML {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" />
 <style>
 :root {
   --bg: #252422;
@@ -722,6 +723,7 @@ html, body {
     noteId: null,
     lines: [''],
     readOnly: false,
+    isDirty: false,
     markupMode: 'hide', // 'hide' | 'dim' | 'show'
     autoSortTodos: false,
     activeLine: -1,
@@ -1408,11 +1410,11 @@ html, body {
         i++; continue;
       }
 
-      // 5. Inline Image ![alt](src)
+      // 5. Inline Image ![alt](src) — strictly local verified data: attachments (never auto-fetch remote URLs)
       const imgMatch = parseImageLine(line);
       if (imgMatch && focusLineIdx !== i) {
-        const resolved = state.images[imgMatch.src] || (imgMatch.src.startsWith('http') ? imgMatch.src : null);
-        if (resolved) {
+        const resolved = state.images[imgMatch.src] || null;
+        if (resolved && resolved.startsWith('data:')) {
           const wrap = document.createElement('div');
           wrap.className = 'md-img-wrap';
           wrap.innerHTML = `<img src="${escapeHtml(resolved)}" alt="${escapeHtml(imgMatch.alt)}" />${imgMatch.alt ? `<div class="md-img-caption">${escapeHtml(imgMatch.alt)}</div>` : ''}`;
@@ -2211,10 +2213,12 @@ html, body {
   }
 
   function scheduleSave() {
+    state.isDirty = true;
     if (state.saveTimer) clearTimeout(state.saveTimer);
     state.saveTimer = setTimeout(() => {
       state.saveTimer = null;
-      if (state.noteId) {
+      if (state.noteId && state.isDirty) {
+        state.isDirty = false;
         postSwift({ type: 'bodyChanged', noteId: state.noteId, body: state.lines.join('\n') });
       }
     }, 180);
@@ -2254,6 +2258,7 @@ html, body {
       state.lines = (payload.body || '').replace(/\r\n/g, '\n').split('\n');
       if (state.lines.length === 0) state.lines = [''];
       state.readOnly = !!payload.readOnly;
+      state.isDirty = false;
       state.images = payload.images || {};
       state.foldedHeadings.clear();
       state.undoStack = [];
@@ -2269,6 +2274,23 @@ html, body {
         state.activeLine = -1;
         renderDocument(-1);
       }
+    },
+
+    clearDocument() {
+      if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+      state.noteId = null;
+      state.lines = [''];
+      state.readOnly = true;
+      state.isDirty = false;
+      state.images = {};
+      state.foldedHeadings.clear();
+      state.undoStack = [];
+      state.redoStack = [];
+      state.activeLine = -1;
+      hideAutocomplete();
+      propsBarEl.innerHTML = '';
+      propsBarEl.classList.remove('visible');
+      docEl.innerHTML = '';
     },
 
     applyFormat(cmd) {
@@ -2325,7 +2347,8 @@ html, body {
         clearTimeout(state.saveTimer);
         state.saveTimer = null;
       }
-      if (state.noteId) {
+      if (state.noteId && state.isDirty) {
+        state.isDirty = false;
         postSwift({ type: 'bodyChanged', noteId: state.noteId, body: state.lines.join('\n') });
       }
     }

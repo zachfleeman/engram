@@ -140,6 +140,10 @@ public actor CloudKitWebSyncAdapter {
     private let http: CloudKitWebHTTPClient
     private let deviceID: String
     private var zoneEnsured = false
+    /// Tracks which optional content fields (`bodyAsset`, `cipher`, `cipherAsset`, `keyID`) were seen
+    /// on each server record so locking or shrinking a note explicitly sends `null` for obsolete fields
+    /// without ever sending undefined fields to Production CloudKit.
+    private var knownServerFields: [String: Set<String>] = [:]
 
     public init(
         config: CloudKitWebConfig,
@@ -171,7 +175,8 @@ public actor CloudKitWebSyncAdapter {
         if status == 421 {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let redir = obj["redirectURL"] as? String,
-               let redirURL = URL(string: redir) {
+               let redirURL = URL(string: redir),
+               Self.isTrustedAppleAuthURL(redirURL) {
                 return .signInRequired(redirectURL: redirURL)
             }
             throw CloudKitWebError.httpError(statusCode: 421, message: "Apple ID sign-in required.")
@@ -198,16 +203,29 @@ public actor CloudKitWebSyncAdapter {
         return .signedIn(userRecordName: "_default")
     }
 
-    /// Extracts `ckWebAuthToken` from an Apple ID redirect callback URL.
+    /// Verifies that an auth redirect URL genuinely points to Apple's HTTPS authentication hosts.
+    public static func isTrustedAppleAuthURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "apple.com" || host.hasSuffix(".apple.com")
+            || host == "icloud.com" || host.hasSuffix(".icloud.com")
+    }
+
+    /// Extracts `ckWebAuthToken` strictly from Engram's configured redirect callback URL.
     public static func extractWebAuthToken(from callbackURL: URL) -> String? {
         guard let comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        guard comps.scheme?.lowercased() == "https",
+              let host = comps.host?.lowercased(),
+              host == "engram.local" || host.hasSuffix(".engram.local"),
+              comps.path == "/cloudkit-auth" || comps.path == "/auth" else {
             return nil
         }
         if let token = comps.queryItems?.first(where: { $0.name == "ckWebAuthToken" })?.value,
            !token.isEmpty {
             return token
         }
-        // Check fragment parameters as well
         if let frag = comps.fragment {
             let fragComps = URLComponents(string: "https://engram.local/?\(frag)")
             if let token = fragComps?.queryItems?.first(where: { $0.name == "ckWebAuthToken" })?.value,
@@ -312,7 +330,9 @@ public actor CloudKitWebSyncAdapter {
             if let savedTag = try await pushNote(snap, changeTag: changeTags[note.id]) {
                 changeTags[note.id] = savedTag
                 report.pushed += 1
-                if let snapData = try? JSONEncoder().encode(snap),
+                var baseToSave = snap
+                if baseToSave.locked { baseToSave.body = "" }
+                if let snapData = try? JSONEncoder().encode(baseToSave),
                    let snapJSON = String(data: snapData, encoding: .utf8) {
                     try? await engine.writer.saveSyncBaseMetadata(
                         remote: Self.remoteName, entityKind: "note", entityID: note.id, baseMeta: snapJSON
@@ -426,16 +446,22 @@ public actor CloudKitWebSyncAdapter {
 
                 if isDeleted {
                     if recordType == "ENNote" || (!recordName.hasPrefix("tag:") && !recordName.hasPrefix("vk:") && !recordName.hasPrefix("blob:")) {
-                        try? await engine.writer.permanentlyDeleteNote(id: recordName)
-                        engine.emit(.noteDeleted(recordName))
+                        if VaultCrypto.isValidSyncIdentifier(recordName) {
+                            // Snapshot before remote delete so accidental deletions are recoverable in revision history
+                            _ = try? await engine.writer.createRevisionSnapshot(noteID: recordName)
+                            try? await engine.writer.permanentlyDeleteNote(id: recordName)
+                            engine.emit(.noteDeleted(recordName))
+                        }
                     }
                     continue
                 }
 
                 let fields = (rec["fields"] as? [String: [String: Any]]) ?? [:]
+                knownServerFields[recordName] = Set(fields.keys)
 
                 switch recordType {
                 case "ENNote":
+                    guard VaultCrypto.isValidSyncIdentifier(recordName) else { continue }
                     remoteNoteIDs.insert(recordName)
                     if let remoteSnap = try await decodeWebNote(recordName: recordName, fields: fields) {
                         let base = baseSnapshots[remoteSnap.id]
@@ -485,8 +511,10 @@ public actor CloudKitWebSyncAdapter {
                             }
                         }
 
-                        baseSnapshots[remoteSnap.id] = remoteSnap
-                        if let remoteData = try? JSONEncoder().encode(remoteSnap),
+                        var remoteBase = remoteSnap
+                        if remoteBase.locked { remoteBase.body = "" }
+                        baseSnapshots[remoteSnap.id] = remoteBase
+                        if let remoteData = try? JSONEncoder().encode(remoteBase),
                            let remoteJSON = String(data: remoteData, encoding: .utf8) {
                             try? await engine.writer.saveSyncBaseMetadata(
                                 remote: Self.remoteName, entityKind: "note", entityID: remoteSnap.id, baseMeta: remoteJSON
@@ -513,7 +541,7 @@ public actor CloudKitWebSyncAdapter {
                             createdAt: intField("createdAt", in: fields) ?? Note.nowMs(),
                             modifiedAt: intField("modifiedAt", in: fields) ?? Note.nowMs()
                         )
-                        try? await engine.writer.saveVaultKey(keyRec)
+                        try? await engine.writer.saveRemoteVaultKey(keyRec)
                         vaultKeysSynced += 1
                     }
 
@@ -537,7 +565,7 @@ public actor CloudKitWebSyncAdapter {
                        let rawData = try? await downloadBytes(from: downloadURL) {
                         if mimeType == Self.vaultKeyAttachmentMimeType {
                             if let keyRec = try? JSONDecoder().decode(VaultKeyRecord.self, from: rawData) {
-                                try? await engine.writer.saveVaultKey(keyRec)
+                                try? await engine.writer.saveRemoteVaultKey(keyRec)
                                 vaultKeysSynced += 1
                             }
                         } else if !blobHash.isEmpty && !engine.blobStore.exists(hash: blobHash) {
@@ -567,8 +595,9 @@ public actor CloudKitWebSyncAdapter {
     ]
 
     private static func isUntouchedStarterNote(_ note: Note) -> Bool {
-        guard !note.locked else { return false }
-        if starterNoteIDs.contains(note.id) && note.modifiedAt == note.createdAt {
+        // Never prune a note that has been edited by the user!
+        guard !note.locked, note.modifiedAt == note.createdAt else { return false }
+        if starterNoteIDs.contains(note.id) {
             return true
         }
         if note.body.contains("#getting-started #guides/welcome")
@@ -580,8 +609,7 @@ public actor CloudKitWebSyncAdapter {
             return true
         }
         if note.title == "Welcome"
-            && note.body.contains("Notes are Markdown. The syntax hides until your cursor is on it:")
-            && note.modifiedAt == note.createdAt {
+            && note.body.contains("Notes are Markdown. The syntax hides until your cursor is on it:") {
             return true
         }
         return false
@@ -661,24 +689,45 @@ public actor CloudKitWebSyncAdapter {
             "deviceID": ["value": snap.lastEditorDeviceID],
         ]
 
+        let seenFields = knownServerFields[snap.id] ?? []
+
         if snap.locked {
             guard let cipher = snap.cipher else { return nil }
+            // CRITICAL (H2): Explicitly clear plaintext `body` (and any previously attached `bodyAsset`)
+            // so locking a note on Linux never leaves pre-lock plaintext on Apple's servers!
+            fields["body"] = ["value": NSNull()]
+            if seenFields.contains("bodyAsset") {
+                fields["bodyAsset"] = ["value": NSNull()]
+            }
             if let keyID = snap.keyID {
                 fields["keyID"] = ["value": keyID]
             }
             if cipher.count > 450_000 {
                 let assetReceipt = try await uploadAsset(recordType: "ENNote", fieldName: "cipherAsset", data: cipher)
                 fields["cipherAsset"] = ["value": assetReceipt]
+                if seenFields.contains("cipher") {
+                    fields["cipher"] = ["value": NSNull()]
+                }
             } else {
                 fields["cipher"] = ["value": cipher.base64EncodedString()]
+                if seenFields.contains("cipherAsset") {
+                    fields["cipherAsset"] = ["value": NSNull()]
+                }
             }
         } else {
             let bodyData = Data(snap.body.utf8)
+            if seenFields.contains("cipher") { fields["cipher"] = ["value": NSNull()] }
+            if seenFields.contains("cipherAsset") { fields["cipherAsset"] = ["value": NSNull()] }
+            if seenFields.contains("keyID") { fields["keyID"] = ["value": NSNull()] }
             if bodyData.count > 450_000 {
                 let assetReceipt = try await uploadAsset(recordType: "ENNote", fieldName: "bodyAsset", data: bodyData)
                 fields["bodyAsset"] = ["value": assetReceipt]
+                fields["body"] = ["value": NSNull()]
             } else {
                 fields["body"] = ["value": snap.body]
+                if seenFields.contains("bodyAsset") {
+                    fields["bodyAsset"] = ["value": NSNull()]
+                }
             }
         }
 
@@ -869,7 +918,8 @@ public actor CloudKitWebSyncAdapter {
         if status == 421 {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let redir = obj["redirectURL"] as? String,
-               let redirURL = URL(string: redir) {
+               let redirURL = URL(string: redir),
+               Self.isTrustedAppleAuthURL(redirURL) {
                 throw CloudKitWebError.signInRequired(redirectURL: redirURL)
             }
             throw CloudKitWebError.httpError(statusCode: 421, message: "Apple ID sign-in expired. Please sign in again.")

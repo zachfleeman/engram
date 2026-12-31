@@ -247,15 +247,22 @@ struct EngramApp: App {
         guard let request = EngramURLAction.parseRequest(url) else { return }
         let action = request.action
 
-        if action.isMutating {
+        let hasCallback = request.xSuccess != nil || request.xError != nil
+        if action.isMutating || hasCallback {
             let alert = NSAlert()
             alert.alertStyle = .informational
-            alert.messageText = "Allow external link to modify your notes?"
-            alert.informativeText = url.absoluteString
+            alert.messageText = action.isMutating
+                ? "Allow external link to modify your notes?"
+                : "Allow external link with callback?"
+            var detail = url.absoluteString
+            if let cb = request.xSuccess {
+                detail += "\n\nCallback: \(cb.absoluteString)"
+            }
+            alert.informativeText = detail
             alert.addButton(withTitle: "Allow")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else {
-                invokeCallback(request.xError, params: ["errorMessage": "Cancelled"])
+                // Never invoke external x-error URLs when the user rejects the request
                 return
             }
         }
@@ -334,9 +341,8 @@ struct EngramApp: App {
                 }
             case let .grabURL(urlStr, tags):
                 guard let remoteURL = URL(string: urlStr),
-                      let scheme = remoteURL.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https" else {
-                    throw EngramError.invalidQuery("Invalid URL")
+                      EngramURLAction.isSafeExternalFetchURL(remoteURL) else {
+                    throw EngramError.invalidQuery("Invalid or blocked URL")
                 }
                 let (data, _) = try await URLSession.shared.data(from: remoteURL)
                 let html = String(decoding: data, as: UTF8.self)
@@ -362,14 +368,14 @@ struct EngramApp: App {
 
     @MainActor
     private func invokeCallback(_ baseURL: URL?, params: [String: String]) {
-        guard let baseURL else { return }
+        guard let baseURL, EngramURLAction.isAllowedCallbackURL(baseURL) else { return }
         guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return }
         var items = comps.queryItems ?? []
         for (k, v) in params {
             items.append(URLQueryItem(name: k, value: v))
         }
         comps.queryItems = items.isEmpty ? nil : items
-        if let finalURL = comps.url {
+        if let finalURL = comps.url, EngramURLAction.isAllowedCallbackURL(finalURL) {
             NSWorkspace.shared.open(finalURL)
         }
     }

@@ -54,6 +54,7 @@ enum EngramDialogs {
         onSignOutICloud: @escaping () -> Void,
         onSyncNow: @escaping () -> Void,
         onSetupVaultPassword: @escaping (String, String?) -> Void,
+        onChangeVaultPassword: @escaping (String, String, String?) -> Void,
         onLockAllNotes: @escaping () -> Void,
         onCreateBackup: @escaping (String) -> Void,
         onRestoreBackup: @escaping (String) -> Void,
@@ -387,10 +388,22 @@ enum EngramDialogs {
             gtk_editable_set_text(engram_as_editable(davE2EERow), prefs.webDAVEncryptionPassphrase)
         }
 
+        let davConnectRow = adw_action_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(davConnectRow), "Connection")
+        adw_action_row_set_subtitle(
+            engram_as_adw_action_row(davConnectRow),
+            "Requires HTTPS (except localhost). Set passphrase before connecting to enable E2EE."
+        )
+        let davConnectBtn = gtk_button_new_with_label(prefs.webDAVConnected ? "Save & Sync" : "Connect & Sync")!
+        gtk_widget_set_valign(davConnectBtn, GTK_ALIGN_CENTER)
+        gtk_widget_add_css_class(davConnectBtn, "suggested-action")
+        adw_action_row_add_suffix(engram_as_adw_action_row(davConnectRow), davConnectBtn)
+
         adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davURLRow)
         adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davUserRow)
         adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davPassRow)
         adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davE2EERow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davConnectRow)
         adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(webdavGroup))
 
         // --- Backend 3: Linked Folder (Obsidian / Syncthing / Git) ---
@@ -465,15 +478,18 @@ enum EngramDialogs {
                     subtitle = "Sign in with your Apple ID below to start syncing."
                 }
             case .webdav:
-                if prefs.hasWebDAVURL {
+                if prefs.hasWebDAVURL && prefs.webDAVConnected {
                     headline = "WebDAV Sync is active"
                     let e2ee = !prefs.webDAVEncryptionPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     subtitle = lastSyncSummary.isEmpty
                         ? (e2ee ? "End-to-end encrypted · \(prefs.webDAVServerURL)" : prefs.webDAVServerURL)
                         : lastSyncSummary
+                } else if prefs.hasWebDAVURL {
+                    headline = "WebDAV ready to connect"
+                    subtitle = "Finish entering credentials and optional E2EE passphrase, then click Connect & Sync."
                 } else {
                     headline = "Enter a WebDAV server URL"
-                    subtitle = "Configure Nextcloud, OwnCloud, Synology, or any WebDAV endpoint below."
+                    subtitle = "Configure Nextcloud, OwnCloud, Synology, or any HTTPS WebDAV endpoint below."
                 }
             case .linkedFolder:
                 if let path = prefs.linkedVaultPath, !path.isEmpty {
@@ -557,21 +573,33 @@ enum EngramDialogs {
 
         connectVoid(davURLRow, signal: "changed") {
             prefs.webDAVServerURL = gtk_editable_get_text(engram_as_editable(davURLRow)).map { String(cString: $0) } ?? ""
+            // Pause live sync while editing WebDAV server URL so plaintext cannot upload before passphrase is set
+            prefs.webDAVConnected = false
+            gtk_button_set_label(engram_as_button(davConnectBtn), "Connect & Sync")
             refreshSyncSectionUI()
-            onUpdatePreferences(prefs)
         }
         connectVoid(davUserRow, signal: "changed") {
             prefs.webDAVUsername = gtk_editable_get_text(engram_as_editable(davUserRow)).map { String(cString: $0) } ?? ""
-            onUpdatePreferences(prefs)
         }
         connectVoid(davPassRow, signal: "changed") {
             prefs.webDAVPassword = gtk_editable_get_text(engram_as_editable(davPassRow)).map { String(cString: $0) } ?? ""
-            onUpdatePreferences(prefs)
         }
         connectVoid(davE2EERow, signal: "changed") {
             prefs.webDAVEncryptionPassphrase = gtk_editable_get_text(engram_as_editable(davE2EERow)).map { String(cString: $0) } ?? ""
             refreshSyncSectionUI()
+        }
+        connectVoid(davConnectBtn, signal: "clicked") {
+            prefs.webDAVServerURL = (gtk_editable_get_text(engram_as_editable(davURLRow)).map { String(cString: $0) } ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            prefs.webDAVUsername = gtk_editable_get_text(engram_as_editable(davUserRow)).map { String(cString: $0) } ?? ""
+            prefs.webDAVPassword = gtk_editable_get_text(engram_as_editable(davPassRow)).map { String(cString: $0) } ?? ""
+            prefs.webDAVEncryptionPassphrase = gtk_editable_get_text(engram_as_editable(davE2EERow)).map { String(cString: $0) } ?? ""
+            guard !prefs.webDAVServerURL.isEmpty else { return }
+            prefs.webDAVConnected = true
+            gtk_button_set_label(engram_as_button(davConnectBtn), "Save & Sync")
+            refreshSyncSectionUI()
             onUpdatePreferences(prefs)
+            onSyncNow()
         }
 
         connectVoid(chooseVaultBtn, signal: "clicked") {
@@ -624,8 +652,13 @@ enum EngramDialogs {
         adw_preferences_group_set_title(engram_as_adw_preferences_group(pwGroup), "Note Password")
         adw_preferences_group_set_description(
             engram_as_adw_preferences_group(pwGroup),
-            hasVault ? "If you forget this password, locked notes can't be recovered." : "Set a Note Password to encrypt individual notes."
+            hasVault
+                ? "Note titles (first line) and #tags stay visible in note lists. If you forget this password, locked notes can't be recovered."
+                : "Set a Note Password to encrypt individual notes. Note titles (first line) and #tags remain visible in note lists."
         )
+
+        let currentPwEntry = adw_password_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(currentPwEntry), "Current Note Password")
 
         let pwEntry = adw_password_entry_row_new()!
         adw_preferences_row_set_title(engram_as_adw_preferences_row(pwEntry), hasVault ? "New Note Password" : "Note Password")
@@ -637,17 +670,25 @@ enum EngramDialogs {
         }
 
         let pwActionRow = adw_action_row_new()!
-        adw_preferences_row_set_title(engram_as_adw_preferences_row(pwActionRow), hasVault ? "Update Password" : "Enable Note Locking")
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(pwActionRow), hasVault ? "Change Password" : "Enable Note Locking")
         let pwBtnBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)!
         gtk_widget_set_valign(pwBtnBox, GTK_ALIGN_CENTER)
-        let savePwBtn = gtk_button_new_with_label(hasVault ? "Save Password" : "Set Password")!
+        let savePwBtn = gtk_button_new_with_label(hasVault ? "Update Password" : "Set Password")!
         gtk_widget_add_css_class(savePwBtn, "suggested-action")
         connectVoid(savePwBtn, signal: "clicked") {
             let pw = gtk_editable_get_text(engram_as_editable(pwEntry)).map { String(cString: $0) } ?? ""
             let hint = gtk_editable_get_text(engram_as_editable(hintEntry)).map { String(cString: $0) } ?? ""
             guard !pw.isEmpty else { return }
-            gtk_editable_set_text(engram_as_editable(pwEntry), "")
-            onSetupVaultPassword(pw, hint.isEmpty ? nil : hint)
+            if hasVault {
+                let currentPw = gtk_editable_get_text(engram_as_editable(currentPwEntry)).map { String(cString: $0) } ?? ""
+                guard !currentPw.isEmpty else { return }
+                gtk_editable_set_text(engram_as_editable(currentPwEntry), "")
+                gtk_editable_set_text(engram_as_editable(pwEntry), "")
+                onChangeVaultPassword(currentPw, pw, hint.isEmpty ? nil : hint)
+            } else {
+                gtk_editable_set_text(engram_as_editable(pwEntry), "")
+                onSetupVaultPassword(pw, hint.isEmpty ? nil : hint)
+            }
         }
         gtk_box_append(engram_as_box(pwBtnBox), savePwBtn)
         if hasVault {
@@ -684,6 +725,9 @@ enum EngramDialogs {
             }
         }
 
+        if hasVault {
+            adw_preferences_group_add(engram_as_adw_preferences_group(pwGroup), currentPwEntry)
+        }
         adw_preferences_group_add(engram_as_adw_preferences_group(pwGroup), pwEntry)
         adw_preferences_group_add(engram_as_adw_preferences_group(pwGroup), hintEntry)
         adw_preferences_group_add(engram_as_adw_preferences_group(pwGroup), pwActionRow)
@@ -758,6 +802,10 @@ enum EngramDialogs {
         onTokenCaptured: @escaping (String) -> Void,
         onCancelled: @escaping () -> Void = {}
     ) {
+        guard CloudKitWebSyncAdapter.isTrustedAppleAuthURL(redirectURL) else {
+            onCancelled()
+            return
+        }
         let dialog = adw_dialog_new()!
         adw_dialog_set_title(dialog, "Sign in with Apple ID")
         adw_dialog_set_content_width(dialog, 500)
@@ -767,7 +815,7 @@ enum EngramDialogs {
         let headerBar = adw_header_bar_new()!
         adw_toolbar_view_add_top_bar(engram_as_adw_toolbar_view(toolbarView), headerBar)
 
-        let webView = engram_webkit_view_new()!
+        let webView = engram_webkit_auth_view_new()!
         gtk_widget_set_hexpand(webView, 1)
         gtk_widget_set_vexpand(webView, 1)
         adw_toolbar_view_set_content(engram_as_adw_toolbar_view(toolbarView), webView)

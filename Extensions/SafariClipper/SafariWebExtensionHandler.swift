@@ -72,7 +72,7 @@ public final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandli
         DispatchQueue.main.async {
             let opened = NSWorkspace.shared.open(targetURL)
             if !opened {
-                Self.logger.error("NSWorkspace failed to open \(targetURL.absoluteString, privacy: .public)")
+                Self.logger.error("NSWorkspace failed to open clipped note URL (host=\(targetURL.host ?? "", privacy: .public), length=\(targetURL.absoluteString.count, privacy: .public))")
             }
             self.complete(context: context, payload: [
                 "ok": opened,

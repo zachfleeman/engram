@@ -98,12 +98,16 @@ public final class BlobStore: Sendable {
 
     /// Generates a safe, path-traversal-proof filename unique within a note's existing filenames.
     public static func sanitizeFilename(_ raw: String, existingNames: Set<String> = []) -> String {
-        let base = (raw as NSString).lastPathComponent
+        let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+        var base = (normalized as NSString).lastPathComponent
             .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
             .replacingOccurrences(of: ":", with: "-")
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let safe = base.isEmpty ? "attachment.bin" : base
+        while base.hasPrefix(".") { base.removeFirst() }
+        base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safe = (base.isEmpty || base == "." || base == ".." || base.contains("..")) ? "attachment.bin" : base
         if !existingNames.contains(safe) { return safe }
 
         let ext = (safe as NSString).pathExtension

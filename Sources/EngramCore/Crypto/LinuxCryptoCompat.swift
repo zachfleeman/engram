@@ -50,6 +50,10 @@ public enum ChaChaPoly {
     }
 
     public static func seal(_ plaintext: Data, using key: SymmetricKey) throws -> SealedBox {
+        try seal(plaintext, using: key, authenticating: Data())
+    }
+
+    public static func seal(_ plaintext: Data, using key: SymmetricKey, authenticating aad: Data) throws -> SealedBox {
         let keyData = key.withUnsafeBytes { Data($0) }
         guard keyData.count == 32 else { throw EngramError.invalidPassword }
         let nonce = LinuxCryptoHelpers.randomBytes(12)
@@ -71,6 +75,14 @@ public enum ChaChaPoly {
             }
         }
         guard initOK == 1 else { throw EngramError.ioError("ChaCha20-Poly1305 encrypt init failed.") }
+
+        if !aad.isEmpty {
+            var aadLen: Int32 = 0
+            let aadOK = aad.withUnsafeBytes { aadPtr in
+                EVP_EncryptUpdate(ctx, nil, &aadLen, aadPtr.bindMemory(to: UInt8.self).baseAddress, Int32(aad.count))
+            }
+            guard aadOK == 1 else { throw EngramError.ioError("ChaCha20-Poly1305 AAD failed.") }
+        }
 
         var ciphertext = Data(count: plaintext.count + 16)
         var len1: Int32 = 0
@@ -111,6 +123,10 @@ public enum ChaChaPoly {
     }
 
     public static func open(_ box: SealedBox, using key: SymmetricKey) throws -> Data {
+        try open(box, using: key, authenticating: Data())
+    }
+
+    public static func open(_ box: SealedBox, using key: SymmetricKey, authenticating aad: Data) throws -> Data {
         let keyData = key.withUnsafeBytes { Data($0) }
         guard keyData.count == 32 else { throw EngramError.invalidPassword }
         let combined = box.combined
@@ -138,6 +154,14 @@ public enum ChaChaPoly {
             }
         }
         guard initOK == 1 else { throw EngramError.invalidPassword }
+
+        if !aad.isEmpty {
+            var aadLen: Int32 = 0
+            let aadOK = aad.withUnsafeBytes { aadPtr in
+                EVP_DecryptUpdate(ctx, nil, &aadLen, aadPtr.bindMemory(to: UInt8.self).baseAddress, Int32(aad.count))
+            }
+            guard aadOK == 1 else { throw EngramError.invalidPassword }
+        }
 
         var plaintext = Data(count: ciphertext.count + 16)
         var len1: Int32 = 0
@@ -176,9 +200,35 @@ public enum LinuxCryptoHelpers {
     public static func randomBytes(_ count: Int) -> Data {
         var buf = [UInt8](repeating: 0, count: count)
         if count > 0 {
-            _ = RAND_bytes(&buf, Int32(count))
+            let rc = RAND_bytes(&buf, Int32(count))
+            precondition(rc == 1, "OpenSSL RAND_bytes CSPRNG failure")
         }
         return Data(buf)
+    }
+
+    public static func hmacSHA256(key: Data, data: Data) -> Data {
+        var out = [UInt8](repeating: 0, count: 32)
+        var outLen: UInt32 = 0
+        let emptyByte: UInt8 = 0
+        withUnsafePointer(to: emptyByte) { emptyPtr in
+            key.withUnsafeBytes { kPtr in
+                data.withUnsafeBytes { dPtr in
+                    let kBase = kPtr.baseAddress ?? UnsafeRawPointer(emptyPtr)
+                    let dBase = dPtr.bindMemory(to: UInt8.self).baseAddress ?? emptyPtr
+                    let res = HMAC(
+                        EVP_sha256(),
+                        kBase,
+                        Int32(key.count),
+                        dBase,
+                        data.count,
+                        &out,
+                        &outLen
+                    )
+                    precondition(res != nil, "OpenSSL HMAC-SHA256 failure")
+                }
+            }
+        }
+        return Data(out.prefix(Int(outLen)))
     }
 
     public static func pbkdf2HMACSHA512(
@@ -187,6 +237,9 @@ public enum LinuxCryptoHelpers {
         iterations: UInt32,
         keyLength: Int = 32
     ) throws -> Data {
+        guard iterations >= 1_000, iterations <= 5_000_000 else {
+            throw EngramError.invalidPassword
+        }
         let passData = Data(password.utf8)
         var derived = Data(count: keyLength)
         let rc = derived.withUnsafeMutableBytes { outPtr in

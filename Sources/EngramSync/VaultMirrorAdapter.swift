@@ -1682,7 +1682,8 @@ public actor VaultMirrorAdapter {
             let decoder = JSONDecoder()
             for file in files where file.pathExtension.lowercased() == "json" {
                 if let data = try? Data(contentsOf: file),
-                   let decoded = try? decoder.decode(MirroredLockedNote.self, from: data) {
+                   let decoded = try? decoder.decode(MirroredLockedNote.self, from: data),
+                   VaultCrypto.isValidSyncIdentifier(decoded.id) {
                     diskLockedByID[decoded.id] = (file, decoded)
                 }
             }
@@ -1708,12 +1709,35 @@ public actor VaultMirrorAdapter {
         for note in localLockedNotes {
             var rememberedRelPath: String? = diskLockedByID[note.id]?.record.originalRelPath
 
-            // CRITICAL SECURITY INVARIANT: remove any plaintext `.md` file for this locked note!
+            // CRITICAL SECURITY INVARIANT: remove any plaintext `.md` file and unreferenced plaintext assets!
             if let vf = vaultFilesByNoteID[note.id] {
                 rememberedRelPath = vf.relPath
                 let plainURL = resolvedRoot.appendingPathComponent(vf.relPath)
                 if fm.fileExists(atPath: plainURL.path) {
-                    try? fm.removeItem(at: plainURL)
+                    // Scrub any plaintext asset files referenced only by this locked note before removing `.md`
+                    if let oldMD = try? String(contentsOf: plainURL, encoding: .utf8) {
+                        let oldParsed = MarkdownParser().parse(oldMD)
+                        let otherUnlockedBodies = activeNotesByID.values
+                            .filter { $0.id != note.id && !$0.locked }
+                            .map(\.body)
+                        let assetsRoot = resolvedRoot.appendingPathComponent("assets", isDirectory: true)
+                        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+                        for ref in oldParsed.attachments {
+                            let safeName = BlobStore.sanitizeFilename(ref.filename)
+                            let assetCandidate = assetsRoot.appendingPathComponent(safeName)
+                            let aVals = try? assetCandidate.resourceValues(forKeys: [.isSymbolicLinkKey])
+                            let resolvedAsset = assetCandidate.standardizedFileURL.resolvingSymlinksInPath()
+                            guard aVals?.isSymbolicLink != true,
+                                  resolvedAsset.path.hasPrefix(rootPrefix),
+                                  fm.fileExists(atPath: resolvedAsset.path) else { continue }
+                            let stillReferenced = otherUnlockedBodies.contains { $0.localizedCaseInsensitiveContains(safeName) }
+                            if !stillReferenced {
+                                try? fm.removeItem(at: resolvedAsset)
+                            }
+                        }
+                    }
+                    // Fail loudly if plaintext `.md` cannot be deleted (never silently drop tracking!)
+                    try fm.removeItem(at: plainURL)
                 }
                 diskFilesByLowerPath.removeValue(forKey: vf.relPath.lowercased())
                 claimedLowerPaths.remove(vf.relPath.lowercased())
@@ -1792,8 +1816,15 @@ public actor VaultMirrorAdapter {
                 }
                 // If note was unlocked locally AFTER remote sidecar's timestamp, remove stale sidecar
                 if existing.modifiedAt > remote.modifiedAt {
-                    if let origPath = remote.originalRelPath, !origPath.isEmpty {
-                        unlockedOriginalPaths[noteID] = origPath
+                    if let origPath = remote.originalRelPath, !origPath.isEmpty,
+                       !origPath.hasPrefix("/"),
+                       !origPath.split(separator: "/").contains(".."),
+                       !origPath.contains("\\") {
+                        let candidateURL = resolvedRoot.appendingPathComponent(origPath).standardizedFileURL
+                        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+                        if candidateURL.path.hasPrefix(rootPrefix) {
+                            unlockedOriginalPaths[noteID] = origPath
+                        }
                     }
                     try? fm.removeItem(at: remoteEntry.url)
                     continue
@@ -1802,7 +1833,7 @@ public actor VaultMirrorAdapter {
                 if let vf = vaultFilesByNoteID[noteID] {
                     let plainURL = resolvedRoot.appendingPathComponent(vf.relPath)
                     if fm.fileExists(atPath: plainURL.path) {
-                        try? fm.removeItem(at: plainURL)
+                        try fm.removeItem(at: plainURL)
                     }
                     diskFilesByLowerPath.removeValue(forKey: vf.relPath.lowercased())
                     claimedLowerPaths.remove(vf.relPath.lowercased())
@@ -1890,16 +1921,12 @@ public actor VaultMirrorAdapter {
             let decoder = JSONDecoder()
             for file in files where file.pathExtension.lowercased() == "json" {
                 guard let data = try? Data(contentsOf: file),
-                      let remoteKey = try? decoder.decode(VaultKeyRecord.self, from: data) else {
+                      let remoteKey = try? decoder.decode(VaultKeyRecord.self, from: data),
+                      VaultCrypto.isValidSyncIdentifier(remoteKey.keyID) else {
                     continue
                 }
-                if let existing = byID[remoteKey.keyID] {
-                    if remoteKey.modifiedAt > existing.modifiedAt {
-                        try await engine.writer.saveVaultKey(remoteKey)
-                        byID[remoteKey.keyID] = remoteKey
-                    }
-                } else {
-                    try await engine.writer.saveVaultKey(remoteKey)
+                if byID[remoteKey.keyID] == nil {
+                    try await engine.writer.saveRemoteVaultKey(remoteKey)
                     byID[remoteKey.keyID] = remoteKey
                 }
             }

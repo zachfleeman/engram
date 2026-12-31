@@ -109,6 +109,54 @@ public enum EngramURLAction: Sendable, Equatable {
         }
     }
 
+    /// Validates whether an x-callback-url (`x-success` / `x-error`) uses a safe non-privileged scheme.
+    public static func isAllowedCallbackURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return false }
+        let blockedSchemes: Set<String> = [
+            "file", "smb", "afp", "ssh", "sftp", "vnc", "telnet", "ftp", "ftps",
+            "javascript", "data", "blob", "about", "applescript", "shell", "terminal",
+            "x-apple.systempreferences", "x-man-page", "disk", "nfs"
+        ]
+        if blockedSchemes.contains(scheme) { return false }
+        return scheme.unicodeScalars.allSatisfy { sc in
+            let v = sc.value
+            return (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) || v == 0x2B || v == 0x2D || v == 0x2E
+        }
+    }
+
+    /// Strict allowlist for clickable Markdown links inside note content (`https`, `http`, `mailto` only).
+    public static func isSafeMarkdownLinkURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "https" || scheme == "http" || scheme == "mailto"
+    }
+
+    /// Blocks SSRF targets (loopback, link-local, RFC 1918 private, and `.local` hosts) for `grab-url` fetches.
+    public static func isSafeExternalFetchURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
+              let rawHost = url.host?.lowercased(), !rawHost.isEmpty else {
+            return false
+        }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") || host == "0.0.0.0" {
+            return false
+        }
+        // IPv6 loopback / link-local / ULA / IPv4-mapped
+        if host == "::1" || host == "::" || host.hasPrefix("fe80:") || host.hasPrefix("fe9") || host.hasPrefix("fea") || host.hasPrefix("feb") || host.hasPrefix("fc") || host.hasPrefix("fd") || host.hasPrefix("::ffff:") {
+            return false
+        }
+        // IPv4 literal checks (127.0.0.0/8, 10.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 0.0.0.0/8)
+        let octets = host.split(separator: ".").compactMap { UInt8($0) }
+        if octets.count == 4 {
+            let (a, b) = (octets[0], octets[1])
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 169 && b == 254 { return false }
+            if a == 172 && (16...31).contains(b) { return false }
+            if a == 192 && b == 168 { return false }
+            if a == 100 && (64...127).contains(b) { return false }
+        }
+        return true
+    }
+
     /// Parses an `engram://` URL along with optional `x-success` and `x-error` x-callback-url parameters.
     public static func parseRequest(_ url: URL) -> EngramURLRequest? {
         guard let action = parse(url) else { return nil }
@@ -117,7 +165,9 @@ public enum EngramURLAction: Sendable, Equatable {
         var xError: URL?
         for item in comps?.queryItems ?? [] {
             let name = item.name.lowercased()
-            guard let raw = nonEmpty(item.value), let parsed = URL(string: raw), let scheme = parsed.scheme, !scheme.isEmpty else {
+            guard let raw = nonEmpty(item.value),
+                  let parsed = URL(string: raw),
+                  isAllowedCallbackURL(parsed) else {
                 continue
             }
             if name == "x-success" {

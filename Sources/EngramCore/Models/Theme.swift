@@ -713,7 +713,39 @@ public struct EngramTheme: Identifiable, Codable, Sendable, Equatable, Hashable 
         ayuMirage, sepia, highContrastLight, highContrastDark
     ]
 
+    /// Validates that a theme color string is strictly `#RRGGBB` or `#RRGGBBAA` hex (blocking CSS/HTML injection).
+    public static func isValidHexColor(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 7 || bytes.count == 9, bytes[0] == 0x23 else { return false } // '#'
+        for b in bytes.dropFirst() {
+            let isHex = (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x46)
+                || (b >= 0x61 && b <= 0x66)
+            if !isHex { return false }
+        }
+        return true
+    }
+
+    public var hasValidHexPalette: Bool {
+        let values: [String] = [
+            palette.sidebarBg, palette.sidebarText, palette.sidebarDim,
+            palette.sidebarSelection, palette.sidebarAccent,
+            palette.listBg, palette.editorBg, palette.text, palette.dimText,
+            palette.syntaxMarker, palette.heading, palette.accent, palette.link,
+            palette.codeBg, palette.codeFg, palette.tagBg, palette.tagFg,
+            palette.quoteBar, palette.quoteText, palette.selectionBg,
+            palette.textSelectionBg, palette.hairline,
+            palette.synKeyword, palette.synString, palette.synNumber,
+            palette.synComment, palette.synType, palette.synFunction,
+            palette.hlYellow, palette.hlGreen, palette.hlBlue,
+            palette.hlPink, palette.hlViolet,
+            palette.danger, palette.warning, palette.success
+        ]
+        return values.allSatisfy(Self.isValidHexColor)
+    }
+
     /// Loads custom JSON themes from a user themes directory alongside built-in palettes.
+    /// Rejects any custom theme containing non-hex palette strings to prevent CSS/HTML injection.
     public static func loadAll(customThemesDirectory: URL?) -> [EngramTheme] {
         var all = builtIn
         guard let dir = customThemesDirectory,
@@ -723,7 +755,8 @@ public struct EngramTheme: Identifiable, Codable, Sendable, Equatable, Hashable 
         let decoder = JSONDecoder()
         for url in files where url.pathExtension.lowercased() == "json" {
             if let data = try? Data(contentsOf: url),
-               let theme = try? decoder.decode(EngramTheme.self, from: data) {
+               let theme = try? decoder.decode(EngramTheme.self, from: data),
+               theme.hasValidHexPalette {
                 all.removeAll { $0.id == theme.id }
                 all.append(theme)
             }

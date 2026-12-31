@@ -376,4 +376,165 @@ struct CrossPlatformSyncTests {
         let files = WebDAVSyncAdapter.parseWebDAVHrefs(xml: xml, collectionPath: "/remote.php/dav/files/zach/engram/notes")
         #expect(files == ["abc-123.enc", "def-456.json"])
     }
+
+    // MARK: - Security Hardening Regression Tests (C1, C2, H2, H9, M2, M3)
+
+    @Test func webDAVBlocksPlaintextDowngradePinTamperingCorruptManifestSwapAndCleartextHTTP() async throws {
+        let (engineA, dirA) = try makeTempEngine("dav-sec-a")
+        let (engineB, dirB) = try makeTempEngine("dav-sec-b")
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        // M3: cleartext http:// non-loopback rejected by default
+        let server = MockWebDAVServer()
+        let insecureAdapter = WebDAVSyncAdapter(
+            config: WebDAVSyncConfig(serverURL: "http://dav.example.com/engram", encryptionPassphrase: "pw"),
+            http: server,
+            kdfIterations: VaultCrypto.fastTestIterations
+        )
+        await #expect(throws: Error.self) {
+            _ = try await insecureAdapter.sync(engine: engineA)
+        }
+
+        // Establish v2 E2EE sync & pin on Device A
+        let cfg = WebDAVSyncConfig(
+            serverURL: "https://dav.example.com/engram",
+            username: "zach",
+            password: "secret",
+            encryptionPassphrase: "strong-sync-passphrase"
+        )
+        let adapterA = WebDAVSyncAdapter(config: cfg, http: server, deviceID: "mac", kdfIterations: VaultCrypto.fastTestIterations)
+        let n1 = try await engineA.createNote(body: "# Alpha\n\nSecret note alpha.")
+        let n2 = try await engineA.createNote(body: "# Beta\n\nSecret note beta.")
+        _ = try await adapterA.sync(engine: engineA)
+
+        // Verify manifest is v2 encrypted
+        let manifestPath = "/engram/engram-manifest.json"
+        let origManifestData = try #require(server.files[manifestPath])
+        let manifestJSON = try JSONSerialization.jsonObject(with: origManifestData) as? [String: Any]
+        #expect(manifestJSON?["version"] as? Int == 2)
+        #expect(manifestJSON?["encrypted"] as? Bool == true)
+
+        // C1 Attack 1: malicious server downgrades manifest to encrypted: false
+        server.files[manifestPath] = Data(#"{"version":1,"encrypted":false}"#.utf8)
+        await #expect(throws: Error.self) {
+            _ = try await adapterA.sync(engine: engineA)
+        }
+
+        // C1 Attack 2: corrupt manifest JSON must fail hard and NOT be overwritten
+        let corrupt = Data("{not-valid-json".utf8)
+        server.files[manifestPath] = corrupt
+        await #expect(throws: Error.self) {
+            _ = try await adapterA.sync(engine: engineA)
+        }
+        #expect(server.files[manifestPath] == corrupt)
+
+        // C1 Attack 3: tampered saltBase64 breaks local pin on Device A
+        var tamperedObj = manifestJSON ?? [:]
+        tamperedObj["saltBase64"] = VaultCrypto.randomBytes(32).base64EncodedString()
+        server.files[manifestPath] = try JSONSerialization.data(withJSONObject: tamperedObj)
+        await #expect(throws: Error.self) {
+            _ = try await adapterA.sync(engine: engineA)
+        }
+
+        // Restore valid manifest, then test M2 ciphertext swap attack (copy n1.enc over n2.enc)
+        server.files[manifestPath] = origManifestData
+        let n1Cipher = try #require(server.files["/engram/notes/\(n1.id).enc"])
+        server.files["/engram/notes/\(n2.id).enc"] = n1Cipher
+
+        let adapterB = WebDAVSyncAdapter(config: cfg, http: server, deviceID: "linux", kdfIterations: VaultCrypto.fastTestIterations)
+        await #expect(throws: Error.self) {
+            _ = try await adapterB.sync(engine: engineB)
+        }
+    }
+
+    @Test func folderSyncPreservesLockedNotesCiphertextAndSealedBlobsAcrossDevices() async throws {
+        let (engineA, dirA) = try makeTempEngine("fs-lock-a")
+        let (engineB, dirB) = try makeTempEngine("fs-lock-b")
+        let syncRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("engram-fs-lock-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+            try? FileManager.default.removeItem(at: syncRoot)
+        }
+
+        let adapterA = try FolderSyncAdapter(rootURL: syncRoot, deviceID: "dev-a")
+        let adapterB = try FolderSyncAdapter(rootURL: syncRoot, deviceID: "dev-b")
+
+        let (keyRec, dataKey) = try VaultCrypto.createVaultKey(password: "folder-lock-pw", iterations: VaultCrypto.fastTestIterations)
+        try await engineA.writer.saveVaultKey(keyRec)
+
+        let note = try await engineA.createNote(body: "# Locked Folder Note\n\nSecret body + image ![](pic.png)")
+        let (blobHash, blobSize) = try engineA.blobStore.store(Data("FAKE_PNG_BYTES".utf8))
+        _ = try await engineA.writer.registerAttachment(
+            noteID: note.id, blobHash: blobHash, filename: "pic.png", mimeType: "image/png", size: blobSize
+        )
+        try await engineA.writer.lockNote(id: note.id, keyID: keyRec.keyID, dataKey: dataKey, blobStore: engineA.blobStore)
+
+        // Device A pushes locked note + vault key + sealed blob
+        let repA = try await adapterA.syncPersisted(engine: engineA)
+        #expect(repA.pushed == 1)
+        #expect(repA.blobsSynced >= 1)
+
+        // Device B pulls -> MUST receive locked=true, intact cipher, keyID, and decryptable sealed attachment!
+        let repB = try await adapterB.syncPersisted(engine: engineB)
+        #expect(repB.pulled == 1)
+
+        let pulledNote = try #require(try await engineB.reader.fetchNote(id: note.id))
+        #expect(pulledNote.locked == true)
+        #expect(pulledNote.body.isEmpty)
+        let pulledCipher = try #require(pulledNote.cipher)
+
+        let pulledKeys = try await engineB.reader.listVaultKeys()
+        #expect(pulledKeys.count == 1)
+        let unwrappedKey = try VaultCrypto.unwrapDataKey(record: pulledKeys[0], password: "folder-lock-pw")
+        let payload = try VaultCrypto.openNotePayload(pulledCipher, using: unwrappedKey)
+        #expect(payload.body.contains("Secret body + image"))
+        #expect(payload.files.count == 1)
+
+        let sealedBlobBytes = try engineB.blobStore.read(hash: payload.files[0].sealedBlobHash)
+        let openedAttachment = try VaultCrypto.openBytes(sealedBlobBytes, using: unwrappedKey)
+        #expect(openedAttachment == Data("FAKE_PNG_BYTES".utf8))
+
+        // Second sync on Device B must NOT overwrite Device A's ciphertext with plaintext
+        let repB2 = try await adapterB.syncPersisted(engine: engineB)
+        #expect(repB2.conflictsCreated == 0)
+    }
+
+    @Test func cloudKitWebClearsServerBodyOnLockAndValidatesAuthURLs() async throws {
+        let (engineA, dirA) = try makeTempEngine("ckweb-lock-clear")
+        defer { try? FileManager.default.removeItem(at: dirA) }
+
+        let server = MockCloudKitWebServer()
+        let config = CloudKitWebConfig(apiToken: "tok", webAuthToken: "valid-session")
+        let adapter = CloudKitWebSyncAdapter(config: config, http: server, deviceID: "linux-sec")
+
+        // Step 1: Push unlocked note -> server holds plaintext body
+        let note = try await engineA.createNote(body: "# Soon Locked\n\nPlaintext on iCloud initially.")
+        _ = try await adapter.sync(engine: engineA)
+        let initialFields = try #require(server.records[note.id]?.fields)
+        let initialBodyVal = (initialFields["body"] as? [String: Any])?["value"] as? String
+        #expect(initialBodyVal?.contains("Plaintext on iCloud") == true)
+
+        // Step 2: Lock note and sync again -> adapter MUST explicitly send NSNull() for "body"
+        let (keyRec, dataKey) = try VaultCrypto.createVaultKey(password: "ck-lock-pw", iterations: VaultCrypto.fastTestIterations)
+        try await engineA.writer.saveVaultKey(keyRec)
+        try await engineA.writer.lockNote(id: note.id, keyID: keyRec.keyID, dataKey: dataKey, blobStore: engineA.blobStore)
+
+        _ = try await adapter.sync(engine: engineA)
+        let lockedFields = try #require(server.records[note.id]?.fields)
+        let bodyField = lockedFields["body"] as? [String: Any]
+        #expect(bodyField?["value"] is NSNull)
+        #expect((lockedFields["locked"] as? [String: Any])?["value"] as? Int == 1)
+
+        // H9: Auth redirect & callback domain validation
+        #expect(CloudKitWebSyncAdapter.isTrustedAppleAuthURL(URL(string: "https://idmsa.apple.com/IDMSWebAuth/signin")!))
+        #expect(!CloudKitWebSyncAdapter.isTrustedAppleAuthURL(URL(string: "http://idmsa.apple.com/IDMSWebAuth/signin")!))
+        #expect(!CloudKitWebSyncAdapter.isTrustedAppleAuthURL(URL(string: "https://evil.example/idmsa.apple.com")!))
+        #expect(CloudKitWebSyncAdapter.extractWebAuthToken(from: URL(string: "https://evil.example/?ckWebAuthToken=stolen")!) == nil)
+        #expect(CloudKitWebSyncAdapter.extractWebAuthToken(from: URL(string: "https://engram.local/cloudkit-auth?ckWebAuthToken=ok123")!) == "ok123")
+    }
 }

@@ -44,6 +44,41 @@ struct EngramCLITests {
         #expect(writeResp?.contains("\"isError\":true") == true)
     }
 
+    @Test func mcpListTagsHidesLockedAndExcludedTagsAndAppendEnforcesPolicy() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("engram-mcp-sec-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let engine = try EngramEngine(dataDirectory: dir)
+        let allowedNote = try await engine.createNote(body: "# Public Work\nSafe content.\n#work/public")
+        _ = try await engine.createNote(body: "# Private Diary\nHidden.\n#personal/journal")
+        let trashedNote = try await engine.createNote(body: "# Old Work\nTrashed secret.\n#work/old")
+        try await engine.writer.setTrashed(id: trashedNote.id, trashed: true)
+
+        let lockedOnly = try await engine.createNote(body: "# Vaulted\nSecret.\n#work/topsecret")
+        let (keyRec, dataKey) = try VaultCrypto.createVaultKey(password: "mcp-pw", iterations: VaultCrypto.fastTestIterations)
+        try await engine.writer.saveVaultKey(keyRec)
+        try await engine.writer.lockNote(id: lockedOnly.id, keyID: keyRec.keyID, dataKey: dataKey, blobStore: engine.blobStore)
+
+        let server = MCPServer(engine: engine, options: .init(allowWrites: true, onlyTags: ["work"], excludeTags: ["personal"]))
+
+        // list_tags must NOT expose tags from locked notes, trashed notes, or excluded notes
+        let listTagsResp = await server.handleRequestJSON(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_tags","arguments":{}}}"#) ?? ""
+        #expect(listTagsResp.contains("work") && listTagsResp.contains("public"))
+        #expect(!listTagsResp.contains("topsecret"))
+        #expect(!listTagsResp.contains("personal"))
+        #expect(!listTagsResp.contains("old"))
+
+        // Trashed note cannot be read by ID
+        let readTrashed = await server.handleRequestJSON(#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_note","arguments":{"id_or_title":"\#(trashedNote.id)"}}}"#) ?? ""
+        #expect(readTrashed.contains("\"isError\":true"))
+
+        // append_to_note must reject introducing an excluded tag
+        let badAppend = await server.handleRequestJSON(#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"append_to_note","arguments":{"id_or_title":"\#(allowedNote.id)","text":"Leaked tag #personal"}}}"#) ?? ""
+        #expect(badAppend.contains("\"isError\":true"))
+        let unchanged = try await engine.reader.fetchNote(id: allowedNote.id)
+        #expect(unchanged?.body.contains("#personal") == false)
+    }
+
     @Test func urlSchemeParsesEngramActionsAndFlagsMutations() {
         let open = EngramURLAction.parse(URL(string: "engram://open-note?title=Spec&header=Intro")!)
         #expect(open == .openNote(id: nil, title: "Spec", heading: "Intro"))

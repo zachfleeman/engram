@@ -135,13 +135,21 @@ public final class SQLiteConnection: @unchecked Sendable {
     }
 
     /// Runs a TRUNCATE WAL checkpoint (used when locking notes so deleted plaintext pages are scrubbed from WAL).
+    /// Retries briefly on SQLITE_BUSY if a concurrent reader is active.
     public func checkpointTruncate() throws {
         guard let db else { return }
         var logFrames: Int32 = 0
         var ckptFrames: Int32 = 0
-        let rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &ckptFrames)
-        if rc != SQLITE_OK && rc != SQLITE_BUSY {
-            throw EngramError.database(code: rc, message: String(cString: sqlite3_errmsg(db)))
+        var rc: Int32 = SQLITE_BUSY
+        for attempt in 0..<6 {
+            rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &ckptFrames)
+            if rc == SQLITE_OK { return }
+            if rc != SQLITE_BUSY {
+                throw EngramError.database(code: rc, message: String(cString: sqlite3_errmsg(db)))
+            }
+            if attempt < 5 {
+                Thread.sleep(forTimeInterval: 0.025)
+            }
         }
     }
 

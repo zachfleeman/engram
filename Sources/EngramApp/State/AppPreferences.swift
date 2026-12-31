@@ -1,6 +1,75 @@
 import SwiftUI
+#if canImport(Security)
+import Security
+#endif
 import EngramCore
 import EngramSync
+
+/// Apple Keychain store for sync credentials (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`)
+/// so WebDAV passwords and E2EE passphrases are never persisted in plaintext `UserDefaults`.
+enum AppleSyncSecretStore {
+    private static let service = "com.zfleeman.engram.sync.secrets"
+    static let webDAVPasswordAccount = "webdav-password"
+    static let webDAVPassphraseAccount = "webdav-e2ee-passphrase"
+
+    @discardableResult
+    static func store(_ value: String, account: String) -> Bool {
+        #if canImport(Security)
+        guard !value.isEmpty else {
+            clear(account: account)
+            return true
+        }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+        var attrs = baseQuery
+        attrs[kSecValueData as String] = Data(value.utf8)
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(attrs as CFDictionary, nil)
+        return status == errSecSuccess
+        #else
+        return false
+        #endif
+    }
+
+    static func lookup(account: String) -> String? {
+        #if canImport(Security)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data,
+              let s = String(data: data, encoding: .utf8), !s.isEmpty else {
+            return nil
+        }
+        return s
+        #else
+        return nil
+        #endif
+    }
+
+    static func clear(account: String) {
+        #if canImport(Security)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true
+        ]
+        SecItemDelete(query as CFDictionary)
+        #endif
+    }
+}
 
 /// Mutually exclusive sync transport per library (CloudKit, WebDAV, or a folder).
 public enum SyncTransportMode: String, Codable, Sendable, CaseIterable {
@@ -230,8 +299,33 @@ public final class AppPreferences {
         self.syncMode = loaded.syncMode
         self.webDAVServerURL = loaded.webDAVServerURL
         self.webDAVUsername = loaded.webDAVUsername
-        self.webDAVPassword = loaded.webDAVPassword
-        self.webDAVPassphrase = loaded.webDAVPassphrase
+
+        // Hydrate WebDAV secrets from Apple Keychain; auto-migrate & scrub any legacy UserDefaults plaintext.
+        var migratedSecrets = false
+        if let kPass = AppleSyncSecretStore.lookup(account: AppleSyncSecretStore.webDAVPasswordAccount) {
+            self.webDAVPassword = kPass
+            if !loaded.webDAVPassword.isEmpty { migratedSecrets = true }
+        } else if !loaded.webDAVPassword.isEmpty {
+            self.webDAVPassword = loaded.webDAVPassword
+            if AppleSyncSecretStore.store(loaded.webDAVPassword, account: AppleSyncSecretStore.webDAVPasswordAccount) {
+                migratedSecrets = true
+            }
+        } else {
+            self.webDAVPassword = ""
+        }
+
+        if let kPhrase = AppleSyncSecretStore.lookup(account: AppleSyncSecretStore.webDAVPassphraseAccount) {
+            self.webDAVPassphrase = kPhrase
+            if !loaded.webDAVPassphrase.isEmpty { migratedSecrets = true }
+        } else if !loaded.webDAVPassphrase.isEmpty {
+            self.webDAVPassphrase = loaded.webDAVPassphrase
+            if AppleSyncSecretStore.store(loaded.webDAVPassphrase, account: AppleSyncSecretStore.webDAVPassphraseAccount) {
+                migratedSecrets = true
+            }
+        } else {
+            self.webDAVPassphrase = ""
+        }
+
         self.linkedVaultPath = loaded.linkedVaultPath
         self.folderSyncPath = loaded.folderSyncPath
         self.autoLockMinutes = loaded.autoLockMinutes
@@ -241,6 +335,9 @@ public final class AppPreferences {
         self.showAsTable = loaded.showAsTable
 
         self.availableThemes = EngramTheme.loadAll(customThemesDirectory: customThemesDirectory)
+        if migratedSecrets {
+            save()
+        }
     }
 
     public func activeTheme(for systemColorScheme: ColorScheme) -> EngramTheme {
@@ -290,6 +387,10 @@ public final class AppPreferences {
     }
 
     private func save() {
+        // Store WebDAV credentials in Apple Keychain; never write plaintext passwords/passphrases into UserDefaults.
+        _ = AppleSyncSecretStore.store(webDAVPassword, account: AppleSyncSecretStore.webDAVPasswordAccount)
+        _ = AppleSyncSecretStore.store(webDAVPassphrase, account: AppleSyncSecretStore.webDAVPassphraseAccount)
+
         let stored = Stored(
             followSystemAppearance: followSystemAppearance,
             themeID: themeID,
@@ -306,8 +407,8 @@ public final class AppPreferences {
             syncMode: syncMode,
             webDAVServerURL: webDAVServerURL,
             webDAVUsername: webDAVUsername,
-            webDAVPassword: webDAVPassword,
-            webDAVPassphrase: webDAVPassphrase,
+            webDAVPassword: "",
+            webDAVPassphrase: "",
             linkedVaultPath: linkedVaultPath,
             folderSyncPath: folderSyncPath,
             autoLockMinutes: autoLockMinutes,

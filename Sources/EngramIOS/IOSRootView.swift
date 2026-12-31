@@ -505,7 +505,7 @@ private struct IOSLockPasswordSetupSheet: View {
                     SecureField("Confirm Password", text: $confirm)
                     TextField("Hint (optional)", text: $hint)
                 } footer: {
-                    Text("If you forget this password, locked notes can't be recovered.")
+                    Text("Note titles (first line) and #tags remain visible in note lists. If you forget this password, locked notes can't be recovered.")
                 }
             }
             .navigationTitle("Set Note Password")

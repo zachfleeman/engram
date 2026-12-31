@@ -41,7 +41,8 @@ public enum ImportAndBackupEngine {
     ) async throws -> ImportReport {
         var report = ImportReport()
         let fm = FileManager.default
-        let resolvedRoot = rootURL.standardizedFileURL
+        let resolvedRoot = rootURL.resolvingSymlinksInPath()
+        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
 
         guard let enumerator = fm.enumerator(
             at: resolvedRoot,
@@ -54,8 +55,10 @@ public enum ImportAndBackupEngine {
         let urls = enumerator.allObjects.compactMap { $0 as? URL }
         for fileURL in urls {
             let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .creationDateKey, .contentModificationDateKey])
-            // Security guard: skip symlinks
+            // Security guard: skip symlinks and any path resolving outside rootURL
             if values?.isSymbolicLink == true { continue }
+            let resolvedFile = fileURL.resolvingSymlinksInPath()
+            guard resolvedFile.path.hasPrefix(rootPrefix) else { continue }
 
             // Handle TextBundle directory as a single unit
             if fileURL.pathExtension.lowercased() == "textbundle" {
@@ -99,13 +102,16 @@ public enum ImportAndBackupEngine {
                 let note = try await engine.writer.createNote(body: body, nowMs: mtimeMs)
                 report.notesImported += 1
 
-                // Import local referenced attachments relative to the Markdown file
+                // Import local referenced attachments relative to the Markdown file (strict symlink & root containment guard)
                 let parsed = MarkdownParser().parse(body)
-                let parentDir = fileURL.deletingLastPathComponent()
+                let parentDir = resolvedFile.deletingLastPathComponent()
                 for ref in parsed.attachments {
-                    let candidate = parentDir.appendingPathComponent(ref.filename).standardizedFileURL
-                    guard candidate.path.hasPrefix(resolvedRoot.path),
-                          let data = try? Data(contentsOf: candidate) else { continue }
+                    let candidate = parentDir.appendingPathComponent(ref.filename)
+                    let candValues = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    guard candValues?.isSymbolicLink != true, candValues?.isRegularFile == true else { continue }
+                    let resolvedCandidate = candidate.resolvingSymlinksInPath()
+                    guard resolvedCandidate.path.hasPrefix(rootPrefix),
+                          let data = try? Data(contentsOf: resolvedCandidate) else { continue }
                     let (hash, size) = try engine.blobStore.store(data)
                     let safeName = BlobStore.sanitizeFilename(ref.filename)
                     _ = try await engine.writer.registerAttachment(
@@ -156,10 +162,15 @@ public enum ImportAndBackupEngine {
     ) async throws -> ImportReport {
         var report = ImportReport()
         let fm = FileManager.default
+        let resolvedBundle = bundleURL.resolvingSymlinksInPath()
+        let bundlePrefix = resolvedBundle.path.hasSuffix("/") ? resolvedBundle.path : resolvedBundle.path + "/"
         let textCandidates = ["text.markdown", "text.md", "text.txt"]
         var body = ""
         for name in textCandidates {
-            let p = bundleURL.appendingPathComponent(name)
+            let p = resolvedBundle.appendingPathComponent(name)
+            let pVals = try? p.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+            guard pVals?.isSymbolicLink != true, pVals?.isRegularFile == true,
+                  p.resolvingSymlinksInPath().path.hasPrefix(bundlePrefix) else { continue }
             if let s = try? String(contentsOf: p, encoding: .utf8) {
                 body = s
                 break
@@ -169,10 +180,14 @@ public enum ImportAndBackupEngine {
         let note = try await engine.writer.createNote(body: body)
         report.notesImported = 1
 
-        let assetsDir = bundleURL.appendingPathComponent("assets", isDirectory: true)
-        if let files = try? fm.contentsOfDirectory(at: assetsDir, includingPropertiesForKeys: nil) {
+        let assetsDir = resolvedBundle.appendingPathComponent("assets", isDirectory: true)
+        if let files = try? fm.contentsOfDirectory(at: assetsDir, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey]) {
             for f in files {
-                guard let data = try? Data(contentsOf: f) else { continue }
+                let fVals = try? f.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                guard fVals?.isSymbolicLink != true, fVals?.isRegularFile == true else { continue }
+                let resolvedAsset = f.resolvingSymlinksInPath()
+                guard resolvedAsset.path.hasPrefix(bundlePrefix),
+                      let data = try? Data(contentsOf: resolvedAsset) else { continue }
                 let (hash, size) = try engine.blobStore.store(data)
                 let name = BlobStore.sanitizeFilename(f.lastPathComponent)
                 _ = try await engine.writer.registerAttachment(
@@ -532,17 +547,30 @@ public enum ImportAndBackupEngine {
             throw EngramError.unsupportedFormat("Backup format version \(manifest.formatVersion) is newer than this version of Engram.")
         }
 
-        // 1. Always write a safety backup before touching the current library
+        // 1. Always write a safety backup before touching the current library (0700 dir, 0600 file, retain last 3)
+        let fm = FileManager.default
         let safetyDir = engine.dataDirectory.appendingPathComponent("SafetyBackups", isDirectory: true)
-        try FileManager.default.createDirectory(at: safetyDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: safetyDir, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: safetyDir.path)
         let safetyURL = safetyDir.appendingPathComponent("pre-restore-\(Note.nowMs()).engrambk")
         _ = try await createBackup(engine: engine, to: safetyURL)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: safetyURL.path)
+        if let existingBackups = try? fm.contentsOfDirectory(at: safetyDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            let sorted = existingBackups
+                .filter { $0.pathExtension.lowercased() == "engrambk" }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            if sorted.count > 3 {
+                for stale in sorted.dropFirst(3) {
+                    try? fm.removeItem(at: stale)
+                }
+            }
+        }
 
-        // 2. Restore vault keys
+        // 2. Restore vault keys (never blindly overwriting existing local keys for a known keyID)
         if let vaultEntry = entries.first(where: { $0.path == "vault_keys.json" }),
            let keys = try? JSONDecoder().decode([VaultKeyRecord].self, from: vaultEntry.data) {
-            for k in keys {
-                try await engine.writer.saveVaultKey(k)
+            for k in keys where VaultCrypto.isValidSyncIdentifier(k.keyID) {
+                try await engine.writer.saveRemoteVaultKey(k)
             }
         }
 
@@ -555,7 +583,8 @@ public enum ImportAndBackupEngine {
         // 4. Restore notes & attachments (both unlocked and locked)
         var restored = 0
         for entry in entries where entry.path.hasSuffix("engram_meta.json") {
-            guard let note = try? JSONDecoder().decode(Note.self, from: entry.data) else { continue }
+            guard let note = try? JSONDecoder().decode(Note.self, from: entry.data),
+                  VaultCrypto.isValidSyncIdentifier(note.id) else { continue }
             let bundleDir = String(entry.path.dropLast("engram_meta.json".count))
             let lockMeta: BackupNoteVaultMeta? = entries
                 .first { $0.path == "\(bundleDir)engram_lock.json" }
@@ -605,7 +634,7 @@ public enum ImportAndBackupEngine {
                 )
 
                 for asset in entries where asset.path.hasPrefix("\(bundleDir)assets/") {
-                    let filename = (asset.path as NSString).lastPathComponent
+                    let filename = BlobStore.sanitizeFilename((asset.path as NSString).lastPathComponent)
                     let (hash, size) = try engine.blobStore.store(asset.data)
                     _ = try await engine.writer.registerAttachment(
                         noteID: note.id, blobHash: hash, filename: filename,
@@ -692,6 +721,7 @@ private final class ENEXStreamParser: NSObject, XMLParserDelegate {
 
     func parse(data: Data) -> [ParsedENEXNote] {
         let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
         parser.delegate = self
         _ = parser.parse()
         return notes
@@ -723,7 +753,7 @@ private final class ENEXStreamParser: NSObject, XMLParserDelegate {
         if inResource {
             switch elementName {
             case "data": resDataB64 = text
-            case "mime": resMime = text
+            case "mime": resMime = ExportEngine.isSafeMimeType(text) ? text : "application/octet-stream"
             case "file-name": if !text.isEmpty { resFilename = text }
             case "resource":
                 if let decoded = Data(base64Encoded: resDataB64, options: .ignoreUnknownCharacters) {

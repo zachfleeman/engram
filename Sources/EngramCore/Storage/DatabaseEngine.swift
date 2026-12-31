@@ -338,6 +338,7 @@ public actor DatabaseWriter {
             try conn.run("DELETE FROM vault_files WHERE note_id = ?;", bindings: [.text(id)])
             try conn.run("DELETE FROM attachments WHERE note_id = ?;", bindings: [.text(id)])
             try conn.run("DELETE FROM note_folds WHERE note_id = ?;", bindings: [.text(id)])
+            try conn.run("DELETE FROM sync_base WHERE entity_kind = 'note' AND entity_id = ?;", bindings: [.text(id)])
             try recordChange(entity: "note", entityID: id, nowMs: nowMs)
         }
     }
@@ -654,9 +655,45 @@ public actor DatabaseWriter {
                     )
                     try syncDerivedRelations(noteID: id, parsed: parsed, nowMs: modifiedAt)
                 } else {
+                    try conn.execute("PRAGMA secure_delete = ON;")
                     try conn.run("DELETE FROM note_links WHERE source_id = ?;", bindings: [.text(id)])
                     try conn.run("DELETE FROM note_aliases WHERE note_id = ?;", bindings: [.text(id)])
                     try conn.run("DELETE FROM note_properties WHERE note_id = ?;", bindings: [.text(id)])
+                    // Scrub any pre-lock plaintext revisions, attachments, OCR/transcripts, sync_base, and vault_files
+                    try conn.run("DELETE FROM note_revisions WHERE note_id = ? AND locked = 0;", bindings: [.text(id)])
+                    let oldHashes = try conn.query(
+                        "SELECT blob_hash FROM attachments WHERE note_id = ?;",
+                        bindings: [.text(id)]
+                    ) { $0.string(0) }
+                    try conn.run("DELETE FROM attachments WHERE note_id = ?;", bindings: [.text(id)])
+                    for oldHash in oldHashes {
+                        let refs: Int = try conn.queryOne(
+                            "SELECT COUNT(*) FROM attachments WHERE blob_hash = ?;",
+                            bindings: [.text(oldHash)],
+                            map: { $0.int(0) }
+                        ) ?? 0
+                        if refs == 0 {
+                            if let bt: (Int64, String) = try conn.queryOne(
+                                "SELECT pk, extracted_text FROM blob_text WHERE blob_hash = ?;",
+                                bindings: [.text(oldHash)],
+                                map: { ($0.int64(0), $0.string(1)) }
+                            ) {
+                                try conn.run("INSERT INTO blob_fts(blob_fts, rowid, extracted_text) VALUES('delete', ?, ?);", bindings: [.int(bt.0), .text(bt.1)])
+                                try conn.run("DELETE FROM blob_text WHERE pk = ?;", bindings: [.int(bt.0)])
+                            }
+                            if let tr: (Int64, String) = try conn.queryOne(
+                                "SELECT pk, transcript_text FROM blob_transcripts WHERE blob_hash = ?;",
+                                bindings: [.text(oldHash)],
+                                map: { ($0.int64(0), $0.string(1)) }
+                            ) {
+                                try conn.run("INSERT INTO transcript_fts(transcript_fts, rowid, transcript_text) VALUES('delete', ?, ?);", bindings: [.int(tr.0), .text(tr.1)])
+                                try conn.run("DELETE FROM blob_transcripts WHERE pk = ?;", bindings: [.int(tr.0)])
+                            }
+                        }
+                    }
+                    try conn.run("UPDATE sync_base SET base_body = NULL, base_meta = NULL WHERE entity_kind = 'note' AND entity_id = ?;", bindings: [.text(id)])
+                    try conn.run("UPDATE vault_files SET base_body = NULL WHERE note_id = ?;", bindings: [.text(id)])
+                    try conn.run("INSERT INTO notes_fts(notes_fts) VALUES('optimize');")
                     if let explicitTags = tags {
                         try conn.run("DELETE FROM note_tags WHERE note_id = ?;", bindings: [.text(id)])
                         for tag in explicitTags {
@@ -726,6 +763,9 @@ public actor DatabaseWriter {
             }
             try recordChange(entity: "note", entityID: id, nowMs: modifiedAt)
         }
+        if locked {
+            try? conn.checkpointTruncate()
+        }
     }
 
     public func saveSyncBaseMetadata(remote: String, entityKind: String, entityID: String, baseMeta: String, nowMs: Int64 = Note.nowMs()) throws {
@@ -750,7 +790,7 @@ public actor DatabaseWriter {
                 INSERT INTO sync_base(remote, entity_kind, entity_id, base_hash, base_body, system_fields, updated_at)
                 VALUES (?, ?, ?, '', ?, ?, ?)
                 ON CONFLICT(remote, entity_kind, entity_id) DO UPDATE SET
-                    base_body = COALESCE(excluded.base_body, sync_base.base_body),
+                    base_body = excluded.base_body,
                     system_fields = excluded.system_fields,
                     updated_at = excluded.updated_at;
                 """,
@@ -1158,7 +1198,9 @@ public actor DatabaseWriter {
               let dict = try? JSONDecoder().decode([String: Int64].self, from: data) else {
             return [:]
         }
-        return dict
+        // Clamp remote fieldVersions so a malicious Int64.max value can never overflow on `+ 1`.
+        let maxSafe: Int64 = Int64.max - 1_000_000
+        return dict.mapValues { max(0, min($0, maxSafe)) }
     }
 
     private func encodeFieldVersions(_ dict: [String: Int64]) -> String {
@@ -1933,11 +1975,20 @@ public final class EngramEngine: Sendable {
 
     public init(dataDirectory: URL, origin: String = "app", runMigrations: Bool = true) throws {
         self.dataDirectory = dataDirectory
-        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        #if os(iOS)
+        try? fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: dataDirectory.path)
+        #else
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataDirectory.path)
+        #endif
         self.blobStore = try BlobStore(dataDirectory: dataDirectory)
         let dbURL = dataDirectory.appendingPathComponent("engram.db")
         self.databasePath = dbURL.path
         self.writer = try DatabaseWriter(databasePath: dbURL.path, origin: origin, runMigrations: runMigrations)
+        #if !os(iOS)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dbURL.path)
+        #endif
         self.reader = try DatabaseReader(databasePath: dbURL.path)
     }
 

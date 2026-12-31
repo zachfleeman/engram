@@ -415,7 +415,7 @@ public struct SpatialCanvasView: View {
                                           let raw = selectedNode.url,
                                           let url = URL(string: raw) {
                                     Button {
-                                        PlatformURLOpener.open(url)
+                                        PlatformURLOpener.openExternalLink(url)
                                     } label: {
                                         Label("Open", systemImage: "safari")
                                     }
@@ -637,7 +637,7 @@ public struct SpatialCanvasView: View {
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
                         if let raw = node.url, let url = URL(string: raw) {
-                            PlatformURLOpener.open(url)
+                            PlatformURLOpener.openExternalLink(url)
                         }
                     }
 
@@ -673,7 +673,7 @@ public struct SpatialCanvasView: View {
                 }
                 if node.type == .link, let raw = node.url, let url = URL(string: raw) {
                     Button {
-                        PlatformURLOpener.open(url)
+                        PlatformURLOpener.openExternalLink(url)
                     } label: {
                         Label("Open Link", systemImage: "safari")
                     }

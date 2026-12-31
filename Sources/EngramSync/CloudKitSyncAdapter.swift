@@ -1501,13 +1501,13 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
     internal func mergeIncomingVaultKey(_ remoteKey: VaultKeyRecord) async {
         let localKeys = (try? await engine.reader.listVaultKeys()) ?? []
         if let existing = localKeys.first(where: { $0.keyID == remoteKey.keyID }) {
-            if remoteKey.modifiedAt >= existing.modifiedAt {
-                try? await engine.writer.saveVaultKey(remoteKey)
-            } else {
+            // Never overwrite an existing local VaultKeyRecord from an unverified remote record;
+            // push our authoritative local key if strictly newer.
+            if existing.modifiedAt > remoteKey.modifiedAt {
                 enqueueVaultKeySave(keyID: existing.keyID)
             }
         } else {
-            try? await engine.writer.saveVaultKey(remoteKey)
+            try? await engine.writer.saveRemoteVaultKey(remoteKey)
         }
     }
 

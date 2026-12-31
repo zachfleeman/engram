@@ -149,6 +149,8 @@ final class EngramLinuxApplication: @unchecked Sendable {
         connectNotify(window, property: "is-active") { [weak self] in
             guard let self else { return }
             if gtk_window_is_active(engram_as_window(self.window)) != 0 {
+                // Enforce auto-lock BEFORE updating lastInteractionDate so waking from sleep/idle seals notes immediately
+                self.enforceAutoLockIfExpired()
                 self.lastInteractionDate = Date()
                 if self.preferences.isActiveSyncConfigured,
                    !self.isSyncRunning,
@@ -244,18 +246,22 @@ final class EngramLinuxApplication: @unchecked Sendable {
         }
     }
 
+    private func enforceAutoLockIfExpired() {
+        let mins = preferences.autoLockMinutes
+        if mins > 0 && !unlockedKeyring.isEmpty && Date().timeIntervalSince(lastInteractionDate) >= Double(mins * 60) {
+            unlockedKeyring.removeAll()
+            unlockedBodies.removeAll()
+            if let cur = activeNote, cur.locked {
+                editor.showLockedState(noteID: cur.id, hint: vaultHint)
+            }
+        }
+    }
+
     private func scheduleNextAutoLockCheck() {
         autoLockTimerID = scheduleGTKTimeout(ms: 30_000) { [weak self] in
             guard let self else { return }
             self.autoLockTimerID = 0
-            let mins = self.preferences.autoLockMinutes
-            if mins > 0 && !self.unlockedKeyring.isEmpty && Date().timeIntervalSince(self.lastInteractionDate) >= Double(mins * 60) {
-                self.unlockedKeyring.removeAll()
-                self.unlockedBodies.removeAll()
-                if let cur = self.activeNote, cur.locked {
-                    self.editor.showLockedState(noteID: cur.id, hint: self.vaultHint)
-                }
-            }
+            self.enforceAutoLockIfExpired()
             self.scheduleNextAutoLockCheck()
         }
     }
@@ -722,8 +728,9 @@ final class EngramLinuxApplication: @unchecked Sendable {
         let isLocked = activeNote?.id == id && (activeNote?.locked ?? false)
         let keyring = unlockedKeyring
 
-        if isLocked {
-            unlockedBodies[id] = body
+        // Never cache plaintext into unlockedBodies or attempt writes when locked without an active key
+        if isLocked && keyring.isEmpty {
+            return
         }
 
         Task {
@@ -732,6 +739,9 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     let updated = try await eng.writer.updateLockedNoteBody(id: id, newBody: body, keyring: keyring)
                     onGTKMain { [weak self = self] in
                         guard let self else { return }
+                        if !self.unlockedKeyring.isEmpty {
+                            self.unlockedBodies[id] = body
+                        }
                         if self.activeNote?.id == id { self.activeNote = updated }
                         self.refreshSidebarAndListKeepingEditor()
                         self.scheduleDebouncedSync()
@@ -786,12 +796,22 @@ final class EngramLinuxApplication: @unchecked Sendable {
         let eng = engine!
         switch action {
         case "copy-md":
-            let body = (activeNote?.id == noteID) ? editor.currentBody() : ""
-            engram_clipboard_set_text(window, body)
-            showToast("Copied Markdown")
+            if let note = activeNote, note.id == noteID {
+                if note.locked && unlockedBodies[noteID] == nil {
+                    showToast("Unlock the note first")
+                    return
+                }
+                let body = editor.currentBody()
+                engram_clipboard_set_text(window, body)
+                showToast("Copied Markdown")
+            }
 
         case "copy-html":
             if let note = activeNote, note.id == noteID {
+                if note.locked && unlockedBodies[noteID] == nil {
+                    showToast("Unlock the note first")
+                    return
+                }
                 var copy = note
                 copy.body = editor.currentBody()
                 let html = ExportEngine.toHTML(note: copy, options: ExportOptions(theme: activeTheme()))
@@ -802,7 +822,16 @@ final class EngramLinuxApplication: @unchecked Sendable {
         case "export":
             Task {
                 guard let note = try? await eng.reader.fetchNote(id: noteID) else { return }
-                let resolvedBody = note.locked ? (self.unlockedBodies[noteID] ?? "") : ((self.activeNote?.id == noteID) ? self.editor.currentBody() : note.body)
+                let resolvedBody: String
+                if note.locked {
+                    guard let unlocked = self.unlockedBodies[noteID] else {
+                        onGTKMain { [weak self = self] in self?.showToast("Unlock the note first") }
+                        return
+                    }
+                    resolvedBody = unlocked
+                } else {
+                    resolvedBody = (self.activeNote?.id == noteID) ? self.editor.currentBody() : note.body
+                }
                 var exportNote = note
                 exportNote.body = resolvedBody
                 let frozenNote = exportNote
@@ -1079,6 +1108,13 @@ final class EngramLinuxApplication: @unchecked Sendable {
         let eng = engine!
         Task {
             do {
+                let existing = try await eng.reader.listVaultKeys()
+                guard existing.isEmpty else {
+                    onGTKMain { [weak self = self] in
+                        self?.showToast("Note Password already exists — use Update Password with your current password")
+                    }
+                    return
+                }
                 let (record, dataKey) = try VaultCrypto.createVaultKey(password: password, hint: hint)
                 try await eng.writer.saveVaultKey(record)
                 onGTKMain { [weak self = self] in
@@ -1087,10 +1123,63 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     self.vaultHint = hint
                     self.unlockedKeyring[record.keyID] = dataKey
                     self.showToast("Note Password configured")
+                    self.scheduleDebouncedSync()
                 }
             } catch {
                 onGTKMain { [weak self = self] in
                     self?.showToast("Vault setup failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func changeVaultPassword(currentPassword: String, newPassword: String, hint: String?) {
+        let eng = engine!
+        Task {
+            do {
+                let keys = try await eng.reader.listVaultKeys()
+                guard !keys.isEmpty else {
+                    onGTKMain { [weak self = self] in
+                        self?.setupVaultPassword(newPassword, hint: hint)
+                    }
+                    return
+                }
+                var rewrappedCount = 0
+                var updatedKeys: [(VaultKeyRecord, SymmetricKey)] = []
+                for keyRec in keys {
+                    if let pair = try? VaultCrypto.rewrapVaultKey(
+                        existingRecord: keyRec,
+                        oldPassword: currentPassword,
+                        newPassword: newPassword,
+                        newHint: hint
+                    ) {
+                        updatedKeys.append(pair)
+                        rewrappedCount += 1
+                    }
+                }
+                guard rewrappedCount > 0 else {
+                    onGTKMain { [weak self = self] in
+                        self?.showToast("Current Note Password is incorrect")
+                    }
+                    return
+                }
+                for (record, _) in updatedKeys {
+                    try await eng.writer.saveVaultKey(record)
+                }
+                let frozenUpdated = updatedKeys
+                onGTKMain { [weak self = self] in
+                    guard let self else { return }
+                    self.hasConfiguredVault = true
+                    self.vaultHint = hint
+                    for (record, dk) in frozenUpdated {
+                        self.unlockedKeyring[record.keyID] = dk
+                    }
+                    self.showToast("Note Password updated")
+                    self.scheduleDebouncedSync()
+                }
+            } catch {
+                onGTKMain { [weak self = self] in
+                    self?.showToast("Password update failed: \(error.localizedDescription)")
                 }
             }
         }
@@ -1183,8 +1272,12 @@ final class EngramLinuxApplication: @unchecked Sendable {
                                 _ = try await eng.writer.removeLockFromNote(id: noteID, keyring: kr, blobStore: eng.blobStore)
                                 onGTKMain {
                                     self.unlockedBodies.removeValue(forKey: noteID)
-                                    self.refreshLibrary(selectNoteID: noteID)
+                                    if self.activeNote?.id == noteID {
+                                        self.openNote(id: noteID, focusEditor: false)
+                                    }
+                                    self.refreshSidebarAndListKeepingEditor()
                                     self.showToast("Removed lock from note")
+                                    self.scheduleDebouncedSync()
                                 }
                             } catch {
                                 onGTKMain { self.showToast("Could not remove lock: \(error.localizedDescription)") }
@@ -1200,6 +1293,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
 
     private func setupAndLockNote(noteID: String, password: String) {
         let eng = engine!
+        editor.flushPendingSave()
         Task {
             do {
                 let (record, dk) = try VaultCrypto.createVaultKey(password: password)
@@ -1210,8 +1304,14 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     self.hasConfiguredVault = true
                     self.unlockedKeyring[record.keyID] = dk
                     self.unlockedBodies.removeValue(forKey: noteID)
-                    self.refreshLibrary(selectNoteID: noteID)
+                    if self.activeNote?.id == noteID {
+                        self.activeNote?.locked = true
+                        self.activeNote?.body = ""
+                        self.editor.showLockedState(noteID: noteID, hint: self.vaultHint)
+                    }
+                    self.refreshSidebarAndListKeepingEditor()
                     self.showToast("Note locked & encrypted")
+                    self.scheduleDebouncedSync()
                 }
             } catch {
                 onGTKMain { [weak self = self] in
@@ -1228,9 +1328,16 @@ final class EngramLinuxApplication: @unchecked Sendable {
             do {
                 try await eng.writer.lockNote(id: noteID, keyID: keyID, dataKey: dataKey, blobStore: eng.blobStore)
                 onGTKMain { [weak self = self] in
-                    self?.unlockedBodies.removeValue(forKey: noteID)
-                    self?.refreshLibrary(selectNoteID: noteID)
-                    self?.showToast("Note locked & encrypted")
+                    guard let self else { return }
+                    self.unlockedBodies.removeValue(forKey: noteID)
+                    if self.activeNote?.id == noteID {
+                        self.activeNote?.locked = true
+                        self.activeNote?.body = ""
+                        self.editor.showLockedState(noteID: noteID, hint: self.vaultHint)
+                    }
+                    self.refreshSidebarAndListKeepingEditor()
+                    self.showToast("Note locked & encrypted")
+                    self.scheduleDebouncedSync()
                 }
             } catch {
                 onGTKMain { [weak self = self] in
@@ -1261,7 +1368,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     || updated.darkThemeID != self.preferences.darkThemeID
                     || updated.typography != self.preferences.typography
                 self.preferences = updated
-                self.preferences.save()
+                self.preferences.save(clearEmptySecrets: updated.syncMode == .webdav && updated.webDAVConnected)
                 if appearanceChanged {
                     self.applyThemeAndAppearance()
                 }
@@ -1282,6 +1389,9 @@ final class EngramLinuxApplication: @unchecked Sendable {
             },
             onSyncNow: { [weak self] in self?.runSyncNow(showToast: true) },
             onSetupVaultPassword: { [weak self] pw, hint in self?.setupVaultPassword(pw, hint: hint) },
+            onChangeVaultPassword: { [weak self] cur, next, hint in
+                self?.changeVaultPassword(currentPassword: cur, newPassword: next, hint: hint)
+            },
             onLockAllNotes: { [weak self] in
                 guard let self else { return }
                 self.unlockedKeyring.removeAll()
@@ -1360,7 +1470,14 @@ final class EngramLinuxApplication: @unchecked Sendable {
 
     private func signOutOfICloud() {
         preferences.cloudKitWebAuthToken = nil
-        preferences.save()
+        LinuxSecretStore.clear(account: LinuxSecretStore.cloudKitWebAuthAccount)
+        preferences.save(clearEmptySecrets: false)
+        cachedCloudKitAdapter = nil
+        cachedCloudKitConfig = nil
+        let fm = FileManager.default
+        for name in ["cloudkit_web_sync_token.txt", "cloudkit_web_changetags.json", "cloudkit_web_zone_ready.flag"] {
+            try? fm.removeItem(at: engine.dataDirectory.appendingPathComponent(name))
+        }
         showToast("Signed out of iCloud")
     }
 
@@ -1486,6 +1603,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 self.lastSyncDate = Date()
                 if clearToken {
                     self.preferences.cloudKitWebAuthToken = nil
+                    LinuxSecretStore.clear(account: LinuxSecretStore.cloudKitWebAuthAccount)
                     self.preferences.save()
                     self.cachedCloudKitAdapter = nil
                 }

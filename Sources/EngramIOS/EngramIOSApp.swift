@@ -48,6 +48,8 @@ struct EngramIOSApp: App {
 
     @State private var showSettings = false
     @State private var showGraph = false
+    @State private var pendingIncomingRequest: EngramURLRequest? = nil
+    @State private var pendingIncomingURLText: String = ""
 
     init() {
         EngramFonts.registerBundledFonts()
@@ -100,6 +102,25 @@ struct EngramIOSApp: App {
             }
             .onOpenURL { url in
                 Task { await handleIncomingURL(url) }
+            }
+            .alert(
+                "Allow external link to modify your notes?",
+                isPresented: Binding(
+                    get: { pendingIncomingRequest != nil },
+                    set: { if !$0 { pendingIncomingRequest = nil } }
+                )
+            ) {
+                Button("Allow") {
+                    if let req = pendingIncomingRequest {
+                        pendingIncomingRequest = nil
+                        Task { await executeMutatingIncomingAction(req.action) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingIncomingRequest = nil
+                }
+            } message: {
+                Text(pendingIncomingURLText)
             }
             .onContinueUserActivity(EngramHandoff.viewNoteActivityType) { activity in
                 Task { @MainActor in
@@ -211,6 +232,11 @@ struct EngramIOSApp: App {
     @MainActor
     private func handleIncomingURL(_ url: URL) async {
         guard let request = EngramURLAction.parseRequest(url) else { return }
+        if request.action.isMutating {
+            pendingIncomingURLText = url.absoluteString
+            pendingIncomingRequest = request
+            return
+        }
         switch request.action {
         case let .openNote(id, title, heading):
             var opened = false
@@ -241,6 +267,14 @@ struct EngramIOSApp: App {
         case .closeWorkspace:
             await store.exitWorkspace()
             store.requestDismissEditor()
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    private func executeMutatingIncomingAction(_ action: EngramURLAction) async {
+        switch action {
         case let .create(title, text, tags, pin):
             var body = text ?? ""
             if let title, !title.isEmpty, !body.hasPrefix("# ") { body = "# \(title)\n\n" + body }

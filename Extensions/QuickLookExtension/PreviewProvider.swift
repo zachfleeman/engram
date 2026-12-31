@@ -35,16 +35,26 @@ public final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
 
     // MARK: - .engrambk Backup Archive Preview
 
+    private static let cspMeta = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';">"#
+
     private static func renderBackupArchiveHTML(at fileURL: URL) throws -> (title: String, html: String) {
         let archiveData = try Data(contentsOf: fileURL)
-        let entries = try ZipArchive.read(data: archiveData)
+        // Inspect paths via central directory without decompressing binary assets, and tightly cap metadata reads
+        let allPaths = try ZipArchive.listEntryPaths(data: archiveData, maxEntries: 10_000)
+        let entries = try ZipArchive.read(
+            data: archiveData,
+            maxEntries: 10_000,
+            maxEntryBytes: 8 * 1024 * 1024,
+            maxTotalBytes: 32 * 1024 * 1024,
+            pathFilter: { $0 == "manifest.json" || $0.hasSuffix("engram_meta.json") }
+        )
 
         let manifest: BackupManifest? = entries
             .first(where: { $0.path == "manifest.json" })
             .flatMap { try? JSONDecoder().decode(BackupManifest.self, from: $0.data) }
 
         let noteMetaEntries = entries.filter { $0.path.hasSuffix("engram_meta.json") }
-        let assetCount = entries.filter { $0.path.contains("/assets/") }.count
+        let assetCount = allPaths.filter { $0.contains("/assets/") }.count
         let decodedNotes: [Note] = noteMetaEntries
             .compactMap { try? JSONDecoder().decode(Note.self, from: $0.data) }
             .sorted { $0.modifiedAt > $1.modifiedAt }
@@ -105,6 +115,7 @@ public final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
         <html lang="en">
         <head>
         <meta charset="UTF-8">
+        \(cspMeta)
         <title>\(filename)</title>
         <style>
         \(sharedStylesheet)
@@ -158,7 +169,8 @@ public final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
 
     private static func renderTextBundleHTML(at bundleURL: URL) throws -> (title: String, html: String) {
         let fm = FileManager.default
-        let resolvedBundle = bundleURL.standardizedFileURL
+        let resolvedBundle = bundleURL.resolvingSymlinksInPath()
+        let bundlePrefix = resolvedBundle.path.hasSuffix("/") ? resolvedBundle.path : resolvedBundle.path + "/"
 
         struct TextBundleInfo: Decodable {
             var version: Int?
@@ -167,12 +179,17 @@ public final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
         }
 
         let infoURL = resolvedBundle.appendingPathComponent("info.json")
-        let bundleInfo: TextBundleInfo? = (try? Data(contentsOf: infoURL))
-            .flatMap { try? JSONDecoder().decode(TextBundleInfo.self, from: $0) }
+        let infoVals = try? infoURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+        let bundleInfo: TextBundleInfo? = (infoVals?.isSymbolicLink != true && infoURL.resolvingSymlinksInPath().path.hasPrefix(bundlePrefix))
+            ? (try? Data(contentsOf: infoURL)).flatMap { try? JSONDecoder().decode(TextBundleInfo.self, from: $0) }
+            : nil
 
         var rawBody = ""
         for candidate in ["text.markdown", "text.md", "text.txt"] {
             let textURL = resolvedBundle.appendingPathComponent(candidate)
+            let vals = try? textURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+            guard vals?.isSymbolicLink != true, vals?.isRegularFile == true,
+                  textURL.resolvingSymlinksInPath().path.hasPrefix(bundlePrefix) else { continue }
             if let text = try? String(contentsOf: textURL, encoding: .utf8) {
                 rawBody = text
                 break
@@ -185,26 +202,32 @@ public final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
             : parsed.title
 
         let assetsDir = resolvedBundle.appendingPathComponent("assets", isDirectory: true)
+        let resolvedAssetsDir = assetsDir.resolvingSymlinksInPath()
+        let assetsPrefix = resolvedAssetsDir.path.hasSuffix("/") ? resolvedAssetsDir.path : resolvedAssetsDir.path + "/"
         let assetURLs = (try? fm.contentsOfDirectory(
-            at: assetsDir,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            at: resolvedAssetsDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         )) ?? []
 
-        // Build inline base64 map for modest local image assets inside the bundle (strict path-traversal guard)
+        // Build inline base64 map for modest local image assets inside the bundle (strict symlink & path guard)
         var inlineAssetDataURIs: [String: String] = [:]
         let maxInlineBytes = 4 * 1024 * 1024
         for assetURL in assetURLs {
-            let standardized = assetURL.standardizedFileURL
-            guard standardized.path.hasPrefix(assetsDir.standardizedFileURL.path + "/") else { continue }
-            let name = standardized.lastPathComponent
+            let vals = try? assetURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard vals?.isSymbolicLink != true, vals?.isRegularFile == true else { continue }
+            let resolvedAsset = assetURL.resolvingSymlinksInPath()
+            guard resolvedAsset.path.hasPrefix(assetsPrefix),
+                  resolvedAsset.path.hasPrefix(bundlePrefix) else { continue }
+            let name = resolvedAsset.lastPathComponent
             let kind = AttachmentKind.from(filename: name)
+            let mime = BlobStore.mimeType(forFilename: name)
             guard (kind == .image || kind == .gif),
-                  let data = try? Data(contentsOf: standardized),
+                  ExportEngine.isSafeInlineImageMimeType(mime),
+                  let data = try? Data(contentsOf: resolvedAsset),
                   data.count <= maxInlineBytes else {
                 continue
             }
-            let mime = BlobStore.mimeType(forFilename: name)
             let dataURI = "data:\(mime);base64,\(data.base64EncodedString())"
             inlineAssetDataURIs[name] = dataURI
             inlineAssetDataURIs["assets/\(name)"] = dataURI
@@ -237,6 +260,7 @@ public final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
         <html lang="en">
         <head>
         <meta charset="UTF-8">
+        \(cspMeta)
         <title>\(escapeHTML(displayTitle))</title>
         <style>
         \(sharedStylesheet)
@@ -274,7 +298,7 @@ public final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
         return """
         <!DOCTYPE html>
         <html lang="en">
-        <head><meta charset="UTF-8"><title>\(name)</title><style>\(sharedStylesheet)</style></head>
+        <head><meta charset="UTF-8">\(cspMeta)<title>\(name)</title><style>\(sharedStylesheet)</style></head>
         <body>
           <header class="doc-header">
             <div class="eyebrow">Engram Preview</div>

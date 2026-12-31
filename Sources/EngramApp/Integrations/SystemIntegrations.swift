@@ -53,13 +53,26 @@ public final class WebKitPDFExporter: NSObject, WKNavigationDelegate {
     public func renderPDF(html: String) async throws -> Data {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 612, height: 792), configuration: config)
         wv.navigationDelegate = self
         self.webView = wv
 
+        let cspTag = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';">"#
+        let hardenedHTML: String
+        if html.contains("Content-Security-Policy") {
+            hardenedHTML = html
+        } else if let headRange = html.range(of: "<head>", options: [.caseInsensitive]) {
+            var copy = html
+            copy.insert(contentsOf: "\n\(cspTag)\n", at: headRange.upperBound)
+            hardenedHTML = copy
+        } else {
+            hardenedHTML = "\(cspTag)\n\(html)"
+        }
+
         return try await withCheckedThrowingContinuation { cont in
             self.continuation = cont
-            wv.loadHTMLString(html, baseURL: nil)
+            wv.loadHTMLString(hardenedHTML, baseURL: nil)
         }
     }
 
@@ -125,43 +138,64 @@ public enum EngramClipboardExporter {
         #if os(macOS)
         let pb = NSPasteboard.general
         pb.clearContents()
+        let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
         switch format {
         case .markdown:
+            let types: [NSPasteboard.PasteboardType] = note.locked ? [.string, concealedType, transientType] : [.string]
+            pb.declareTypes(types, owner: nil)
             pb.setString(ExportEngine.prepareBody(note.body, options: opts), forType: .string)
 
         case .plainText:
+            let types: [NSPasteboard.PasteboardType] = note.locked ? [.string, concealedType, transientType] : [.string]
+            pb.declareTypes(types, owner: nil)
             pb.setString(ExportEngine.toPlainText(note: note, options: opts), forType: .string)
 
         case .html:
             let html = ExportEngine.toHTML(note: note, attachments: attachments, blobStore: blobStore, options: opts)
             let plain = ExportEngine.toPlainText(note: note, options: opts)
-            pb.declareTypes([.html, .string], owner: nil)
+            let types: [NSPasteboard.PasteboardType] = note.locked ? [.html, .string, concealedType, transientType] : [.html, .string]
+            pb.declareTypes(types, owner: nil)
             pb.setString(html, forType: .html)
             pb.setString(plain, forType: .string)
 
         case .rtf:
             let rtfData = ExportEngine.toRTF(note: note, options: opts)
             let plain = ExportEngine.toPlainText(note: note, options: opts)
-            pb.declareTypes([.rtf, .string], owner: nil)
+            let types: [NSPasteboard.PasteboardType] = note.locked ? [.rtf, .string, concealedType, transientType] : [.rtf, .string]
+            pb.declareTypes(types, owner: nil)
             pb.setData(rtfData, forType: .rtf)
             pb.setString(plain, forType: .string)
         }
+        if note.locked {
+            pb.setData(Data(), forType: concealedType)
+            pb.setData(Data(), forType: transientType)
+        }
         #else
         let pb = UIPasteboard.general
+        let items: [[String: Any]]
         switch format {
         case .markdown:
-            pb.string = ExportEngine.prepareBody(note.body, options: opts)
+            items = [[UTType.plainText.identifier: ExportEngine.prepareBody(note.body, options: opts)]]
         case .plainText:
-            pb.string = ExportEngine.toPlainText(note: note, options: opts)
+            items = [[UTType.plainText.identifier: ExportEngine.toPlainText(note: note, options: opts)]]
         case .html:
             let html = ExportEngine.toHTML(note: note, attachments: attachments, blobStore: blobStore, options: opts)
             let plain = ExportEngine.toPlainText(note: note, options: opts)
-            pb.items = [[UTType.html.identifier: Data(html.utf8), UTType.plainText.identifier: plain]]
+            items = [[UTType.html.identifier: Data(html.utf8), UTType.plainText.identifier: plain]]
         case .rtf:
             let rtfData = ExportEngine.toRTF(note: note, options: opts)
             let plain = ExportEngine.toPlainText(note: note, options: opts)
-            pb.items = [[UTType.rtf.identifier: rtfData, UTType.plainText.identifier: plain]]
+            items = [[UTType.rtf.identifier: rtfData, UTType.plainText.identifier: plain]]
+        }
+        if note.locked {
+            pb.setItems(items, options: [
+                .localOnly: true,
+                .expirationDate: Date().addingTimeInterval(120)
+            ])
+        } else {
+            pb.items = items
         }
         #endif
     }
@@ -630,8 +664,8 @@ public struct CreateNoteFromURLIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            throw EngramError.unsupportedFormat("Only http and https URLs are supported.")
+        guard EngramURLAction.isSafeExternalFetchURL(url) else {
+            throw EngramError.unsupportedFormat("Only public http and https URLs are supported.")
         }
         let (data, _) = try await URLSession.shared.data(from: url)
         let html = String(decoding: data, as: UTF8.self)

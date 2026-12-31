@@ -885,7 +885,7 @@ struct SettingsView: View {
                 }
                 .disabled(!hasVault)
             } footer: {
-                Text("If you forget this password, locked notes can't be recovered.")
+                Text("Note titles (first line) and #tags remain visible in note lists. If you forget this password, locked notes can't be recovered.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

@@ -370,11 +370,19 @@ public final class LibraryStore {
                 for await event in self.engine.events() {
                     switch event {
                     case let .notesChanged(ids):
+                        for nid in ids {
+                            if let n = try? await self.engine.reader.fetchNote(id: nid), n.locked || n.trashed || n.deleted {
+                                SpotlightIndexer.remove(noteID: nid)
+                            }
+                        }
                         await self.refreshAll()
                         for session in self.allActiveSessions {
                             await session.applyExternalReloadIfNeeded(changedIDs: ids)
                         }
-                    case .tagsChanged, .noteDeleted:
+                    case let .noteDeleted(id):
+                        SpotlightIndexer.remove(noteID: id)
+                        await self.refreshAll()
+                    case .tagsChanged:
                         await self.refreshAll()
                     }
                 }
@@ -1681,7 +1689,7 @@ public final class LibraryStore {
     public func handleEditorNavigation(_ event: EditorNavigationEvent, in session: EditorSession) async {
         switch event {
         case let .openURL(url):
-            PlatformURLOpener.open(url)
+            PlatformURLOpener.openExternalLink(url)
 
         case let .openTag(path):
             await selectSection(.tag(path))

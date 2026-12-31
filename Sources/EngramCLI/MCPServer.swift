@@ -173,9 +173,18 @@ public struct MCPServer: Sendable {
                 return ("# \(note.displayTitle)\n\n\(note.body)", false)
 
             case "list_tags":
-                let tags = try await engine.reader.listTags()
-                let visible = tags.filter { isTagAllowed($0.path) }
-                let payload = visible.map { ["path": $0.path, "count": $0.noteCount] as [String: Any] }
+                // Compute visible tags strictly from unlocked active notes that satisfy --only-tags / --exclude-tags
+                let summaries = try await engine.reader.listNotes(section: .notes)
+                let allowedNotes = summaries.filter { !$0.locked && isTagSetAllowed($0.tags) }
+                var tagCounts: [String: Int] = [:]
+                for summary in allowedNotes {
+                    for tag in summary.tags where isTagAllowed(tag) {
+                        tagCounts[tag, default: 0] += 1
+                    }
+                }
+                let payload = tagCounts.keys.sorted().map { path in
+                    ["path": path, "count": tagCounts[path] ?? 0] as [String: Any]
+                }
                 return (encodeJSON(payload), false)
 
             case "create_note":
@@ -206,6 +215,10 @@ public struct MCPServer: Sendable {
                     return ("Note not found or not accessible.", true)
                 }
                 let newBody = note.body + "\n" + text
+                let parsed = MarkdownParser().parse(newBody)
+                guard isTagSetAllowed(parsed.tags) else {
+                    return ("Appended text introduces tags outside --only-tags / --exclude-tags policy.", true)
+                }
                 _ = try await engine.writer.updateNoteBody(id: note.id, body: newBody)
                 return ("Appended to \(note.displayTitle)", false)
 
@@ -229,8 +242,14 @@ public struct MCPServer: Sendable {
     }
 
     private func resolveNote(_ idOrTitle: String) async throws -> Note? {
-        if let byID = try await engine.reader.fetchNote(id: idOrTitle) { return byID }
-        return try await engine.reader.fetchNoteByTitle(idOrTitle)
+        let note: Note?
+        if let byID = try await engine.reader.fetchNote(id: idOrTitle) {
+            note = byID
+        } else {
+            note = try await engine.reader.fetchNoteByTitle(idOrTitle)
+        }
+        guard let note, !note.deleted, !note.trashed else { return nil }
+        return note
     }
 
     private func isTagAllowed(_ path: String) -> Bool {

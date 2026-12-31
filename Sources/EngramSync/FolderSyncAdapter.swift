@@ -84,7 +84,9 @@ public actor FolderSyncAdapter {
         }
         let report = try await sync(engine: engine, baseSnapshots: &bases)
         for (id, snap) in bases {
-            if let data = try? encoder.encode(snap),
+            var baseToSave = snap
+            if baseToSave.locked { baseToSave.body = "" }
+            if let data = try? encoder.encode(baseToSave),
                let json = String(data: data, encoding: .utf8) {
                 try? await engine.writer.saveSyncBaseMetadata(
                     remote: remoteKey, entityKind: "note", entityID: id, baseMeta: json
@@ -104,8 +106,9 @@ public actor FolderSyncAdapter {
 
         var report = SyncPassReport()
 
-        // 1. Sync Vault keyring first so locked notes on any device can be unlocked
+        // 1. Sync Vault keyring + encrypted blobs first so locked notes on any device can be unlocked
         try await syncVaultKeys(engine: engine)
+        try await syncEncryptedBlobs(engine: engine, report: &report)
 
         // 2. Load all local notes & remote note files
         let localNotes = try await loadAllLocalSnapshots(engine: engine)
@@ -113,7 +116,7 @@ public actor FolderSyncAdapter {
 
         let allIDs = Set(localNotes.keys).union(remoteNotes.keys)
 
-        for id in allIDs {
+        for id in allIDs where VaultCrypto.isValidSyncIdentifier(id) {
             let base = baseSnapshots[id]
             let local = localNotes[id]
             let remote = remoteNotes[id]
@@ -158,8 +161,12 @@ public actor FolderSyncAdapter {
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(at: notesDir, includingPropertiesForKeys: nil)) ?? []
         for url in files where url.pathExtension == "md" {
+            let expectedID = url.deletingPathExtension().lastPathComponent
+            guard VaultCrypto.isValidSyncIdentifier(expectedID) else { continue }
             if let data = try? coordinatedRead(url: url),
-               let snap = try? SyncDocumentCodec.decode(data) {
+               let snap = try? SyncDocumentCodec.decode(data),
+               snap.id == expectedID,
+               VaultCrypto.isValidSyncIdentifier(snap.id) {
                 result[snap.id] = snap
             }
         }
@@ -167,32 +174,63 @@ public actor FolderSyncAdapter {
     }
 
     private func writeRemoteSnapshot(_ snapshot: SyncNoteSnapshot) throws {
+        guard VaultCrypto.isValidSyncIdentifier(snapshot.id) else {
+            throw EngramError.syncError("Invalid note identifier in Folder Sync.")
+        }
         let data = try SyncDocumentCodec.encode(snapshot)
         let url = notesDir.appendingPathComponent("\(snapshot.id).md")
         try coordinatedWrite(data: data, to: url)
     }
 
     private func syncBlob(hash: String, blobStore: BlobStore) throws -> Bool {
-        let prefix = String(hash.prefix(2))
+        let lower = hash.lowercased()
+        guard lower.count == 64, VaultCrypto.isValidSyncIdentifier(lower) else { return false }
+        let prefix = String(lower.prefix(2))
         let remoteSub = blobsDir.appendingPathComponent(prefix, isDirectory: true)
-        let remoteURL = remoteSub.appendingPathComponent(hash)
+        let remoteURL = remoteSub.appendingPathComponent(lower)
         let fm = FileManager.default
 
-        let hasLocal = blobStore.exists(hash: hash)
+        let hasLocal = blobStore.exists(hash: lower)
         let hasRemote = fm.fileExists(atPath: remoteURL.path)
 
         if hasLocal && !hasRemote {
             try fm.createDirectory(at: remoteSub, withIntermediateDirectories: true)
-            let bytes = try blobStore.read(hash: hash)
+            let bytes = try blobStore.read(hash: lower)
             try coordinatedWrite(data: bytes, to: remoteURL)
             return true
         }
         if !hasLocal && hasRemote {
             let bytes = try coordinatedRead(url: remoteURL)
+            guard BlobStore.sha256Hex(bytes).lowercased() == lower else { return false }
             _ = try blobStore.store(bytes)
             return true
         }
         return false
+    }
+
+    private func syncEncryptedBlobs(engine: EngramEngine, report: inout SyncPassReport) async throws {
+        let fm = FileManager.default
+        let localEncrypted = (try? await engine.reader.listEncryptedBlobHashes()) ?? []
+        for hash in localEncrypted {
+            if try syncBlob(hash: hash, blobStore: engine.blobStore) {
+                report.blobsSynced += 1
+            }
+        }
+        // Pull remote blobs (verified by SHA-256) so sealed attachments of locked notes are available offline
+        if let prefixes = try? fm.contentsOfDirectory(at: blobsDir, includingPropertiesForKeys: nil) {
+            for prefixDir in prefixes {
+                guard let files = try? fm.contentsOfDirectory(at: prefixDir, includingPropertiesForKeys: nil) else { continue }
+                for file in files {
+                    let hash = file.lastPathComponent.lowercased()
+                    guard hash.count == 64, VaultCrypto.isValidSyncIdentifier(hash), !engine.blobStore.exists(hash: hash) else { continue }
+                    if let bytes = try? coordinatedRead(url: file),
+                       BlobStore.sha256Hex(bytes).lowercased() == hash {
+                        _ = try? engine.blobStore.store(bytes)
+                        report.blobsSynced += 1
+                    }
+                }
+            }
+        }
     }
 
     private func syncVaultKeys(engine: EngramEngine) async throws {
@@ -203,19 +241,16 @@ public actor FolderSyncAdapter {
         let remoteFiles = (try? fm.contentsOfDirectory(at: vaultDir, includingPropertiesForKeys: nil)) ?? []
         for url in remoteFiles where url.pathExtension == "json" {
             guard let data = try? coordinatedRead(url: url),
-                  let remoteKey = try? JSONDecoder().decode(VaultKeyRecord.self, from: data) else { continue }
-            if let existing = localByID[remoteKey.keyID] {
-                if remoteKey.modifiedAt > existing.modifiedAt {
-                    try await engine.writer.saveVaultKey(remoteKey)
-                    localByID[remoteKey.keyID] = remoteKey
-                }
-            } else {
-                try await engine.writer.saveVaultKey(remoteKey)
+                  let remoteKey = try? JSONDecoder().decode(VaultKeyRecord.self, from: data),
+                  VaultCrypto.isValidSyncIdentifier(remoteKey.keyID) else { continue }
+            // Never overwrite an existing local VaultKeyRecord from an untrusted shared folder!
+            if localByID[remoteKey.keyID] == nil {
+                try await engine.writer.saveRemoteVaultKey(remoteKey)
                 localByID[remoteKey.keyID] = remoteKey
             }
         }
 
-        for (_, key) in localByID {
+        for (_, key) in localByID where VaultCrypto.isValidSyncIdentifier(key.keyID) {
             let url = vaultDir.appendingPathComponent("\(key.keyID).json")
             if let data = try? JSONEncoder().encode(key) {
                 try? coordinatedWrite(data: data, to: url)
@@ -253,13 +288,14 @@ public actor FolderSyncAdapter {
             for summary in list {
                 if let note = try await engine.reader.fetchNote(id: summary.id) {
                     let atts = try await engine.reader.listAttachments(noteID: note.id)
+                    let meta = try? await engine.reader.fetchSyncMetadata(noteID: note.id)
                     let refs = atts.map {
                         NoteFileRef(filename: $0.filename, blobHash: $0.blobHash, mimeType: $0.mimeType, size: $0.size, width: $0.width, height: $0.height)
                     }
                     result[note.id] = SyncNoteSnapshot(
                         id: note.id,
                         title: note.title,
-                        body: note.body,
+                        body: note.locked ? "" : note.body,
                         createdAt: note.createdAt,
                         modifiedAt: note.modifiedAt,
                         pinned: note.pinned,
@@ -270,8 +306,10 @@ public actor FolderSyncAdapter {
                         readOnly: note.readOnly,
                         locked: note.locked,
                         cipher: note.cipher,
+                        keyID: meta?.keyID,
                         conflictOf: note.conflictOf,
                         files: refs,
+                        fieldVersions: meta?.fieldVersions ?? [:],
                         lastEditorDeviceID: deviceID
                     )
                 }
@@ -283,22 +321,28 @@ public actor FolderSyncAdapter {
     private func applySnapshotLocally(_ snap: SyncNoteSnapshot, engine: EngramEngine) async throws {
         if snap.deleted {
             try await engine.writer.permanentlyDeleteNote(id: snap.id, nowMs: snap.modifiedAt)
+            engine.emit(.noteDeleted(snap.id))
             return
         }
-        if let _ = try await engine.reader.fetchNote(id: snap.id) {
-            if !snap.locked {
-                _ = try await engine.writer.updateNoteBody(id: snap.id, body: snap.body, nowMs: snap.modifiedAt)
-            }
-            try await engine.writer.setPinned(id: snap.id, pinned: snap.pinned, nowMs: snap.modifiedAt)
-            try await engine.writer.setArchived(id: snap.id, archived: snap.archived, nowMs: snap.modifiedAt)
-            try await engine.writer.setTrashed(id: snap.id, trashed: snap.trashed, nowMs: snap.modifiedAt)
-            try await engine.writer.setReadOnly(id: snap.id, readOnly: snap.readOnly, nowMs: snap.modifiedAt)
-        } else {
-            _ = try await engine.writer.createNote(id: snap.id, body: snap.body, pinned: snap.pinned, nowMs: snap.createdAt)
-            if snap.archived { try await engine.writer.setArchived(id: snap.id, archived: true, nowMs: snap.modifiedAt) }
-            if snap.trashed { try await engine.writer.setTrashed(id: snap.id, trashed: true, nowMs: snap.modifiedAt) }
-            if snap.readOnly { try await engine.writer.setReadOnly(id: snap.id, readOnly: true, nowMs: snap.modifiedAt) }
-        }
+        try await engine.writer.applyRemoteNoteState(
+            id: snap.id,
+            title: snap.title,
+            body: snap.locked ? "" : snap.body,
+            createdAt: snap.createdAt,
+            modifiedAt: snap.modifiedAt,
+            pinned: snap.pinned,
+            pinnedInTags: snap.pinnedInTags,
+            archived: snap.archived,
+            trashed: snap.trashed,
+            deleted: false,
+            readOnly: snap.readOnly,
+            locked: snap.locked,
+            cipher: snap.cipher,
+            keyID: snap.keyID,
+            conflictOf: snap.conflictOf,
+            fieldVersions: snap.fieldVersions
+        )
+        engine.emit(.notesChanged([snap.id]))
     }
 
     private func coordinatedRead(url: URL) throws -> Data {

@@ -102,8 +102,54 @@ public enum ZipArchive {
         return out
     }
 
-    /// Reads entries from a standard PKZIP archive, rejecting any path-traversal (`..` or leading `/`) entries.
-    public static func read(data: Data) throws -> [Entry] {
+    /// Lists entry paths from the central directory without inflating entry payloads.
+    public static func listEntryPaths(data: Data, maxEntries: Int = 25_000) throws -> [String] {
+        let bytes = [UInt8](data)
+        let n = bytes.count
+        guard n >= 22 else { throw EngramError.unsupportedFormat("Invalid ZIP archive") }
+
+        var eocd = -1
+        let searchStart = max(0, n - 65_557)
+        for i in stride(from: n - 22, through: searchStart, by: -1) {
+            if bytes.readLE32(at: i) == 0x06054b50 {
+                eocd = i
+                break
+            }
+        }
+        guard eocd >= 0 else { throw EngramError.unsupportedFormat("ZIP EOCD not found") }
+
+        let totalEntries = Int(bytes.readLE16(at: eocd + 10))
+        guard totalEntries <= maxEntries else {
+            throw EngramError.unsupportedFormat("ZIP archive exceeds maximum entry limit (\(maxEntries))")
+        }
+        var offset = Int(bytes.readLE32(at: eocd + 16))
+        var paths: [String] = []
+        paths.reserveCapacity(totalEntries)
+
+        for _ in 0..<totalEntries {
+            guard offset + 46 <= n, bytes.readLE32(at: offset) == 0x02014b50 else { break }
+            let nameLen = Int(bytes.readLE16(at: offset + 28))
+            let extraLen = Int(bytes.readLE16(at: offset + 30))
+            let commentLen = Int(bytes.readLE16(at: offset + 32))
+            guard offset + 46 + nameLen <= n else { break }
+            let path = String(decoding: bytes[(offset + 46)..<(offset + 46 + nameLen)], as: UTF8.self)
+            offset += 46 + nameLen + extraLen + commentLen
+            if path.hasSuffix("/") || path.hasPrefix("/") || path.contains("..") || path.contains("\\") {
+                continue
+            }
+            paths.append(path)
+        }
+        return paths
+    }
+
+    /// Reads entries from a standard PKZIP archive, rejecting path-traversal entries and bounding decompression sizes.
+    public static func read(
+        data: Data,
+        maxEntries: Int = 25_000,
+        maxEntryBytes: Int = 100 * 1024 * 1024,
+        maxTotalBytes: Int = 512 * 1024 * 1024,
+        pathFilter: ((String) -> Bool)? = nil
+    ) throws -> [Entry] {
         let bytes = [UInt8](data)
         let n = bytes.count
         guard n >= 22 else { throw EngramError.unsupportedFormat("Invalid ZIP archive") }
@@ -120,9 +166,13 @@ public enum ZipArchive {
         guard eocd >= 0 else { throw EngramError.unsupportedFormat("ZIP EOCD not found") }
 
         let totalEntries = Int(bytes.readLE16(at: eocd + 10))
+        guard totalEntries <= maxEntries else {
+            throw EngramError.unsupportedFormat("ZIP archive exceeds maximum entry limit (\(maxEntries))")
+        }
         var offset = Int(bytes.readLE32(at: eocd + 16))
         var entries: [Entry] = []
-        entries.reserveCapacity(totalEntries)
+        entries.reserveCapacity(min(totalEntries, 1024))
+        var totalDecodedBytes = 0
 
         for _ in 0..<totalEntries {
             guard offset + 46 <= n, bytes.readLE32(at: offset) == 0x02014b50 else { break }
@@ -142,6 +192,15 @@ public enum ZipArchive {
             if path.hasSuffix("/") || path.hasPrefix("/") || path.contains("..") || path.contains("\\") {
                 continue
             }
+            if let pathFilter, !pathFilter(path) {
+                continue
+            }
+
+            let remainingBudget = maxTotalBytes - totalDecodedBytes
+            let effectiveLimit = min(maxEntryBytes, remainingBudget)
+            guard effectiveLimit >= 0, uncompSize <= effectiveLimit else {
+                throw EngramError.unsupportedFormat("ZIP archive exceeds decompression size limit.")
+            }
 
             guard localOffset + 30 <= n, bytes.readLE32(at: localOffset) == 0x04034b50 else { continue }
             let localNameLen = Int(bytes.readLE16(at: localOffset + 26))
@@ -152,14 +211,25 @@ public enum ZipArchive {
             let rawSlice = Data(bytes[dataStart..<(dataStart + compSize)])
             let payload: Data
             if method == 0 {
+                guard rawSlice.count <= effectiveLimit else {
+                    throw EngramError.unsupportedFormat("ZIP archive exceeds decompression size limit.")
+                }
                 payload = rawSlice
             } else if method == 8 {
-                guard let inflated = rawInflate(rawSlice, expectedSize: max(uncompSize, compSize * 4)) else {
-                    throw EngramError.unsupportedFormat("Failed to inflate ZIP entry \(path)")
+                guard let inflated = rawInflate(
+                    rawSlice,
+                    expectedSize: min(max(uncompSize, compSize * 4), effectiveLimit),
+                    maxSize: effectiveLimit
+                ) else {
+                    throw EngramError.unsupportedFormat("Failed to inflate ZIP entry \(path) or entry exceeded size limit.")
                 }
                 payload = inflated
             } else {
                 continue
+            }
+            totalDecodedBytes += payload.count
+            guard totalDecodedBytes <= maxTotalBytes else {
+                throw EngramError.unsupportedFormat("ZIP archive exceeds total decompression limit.")
             }
             entries.append(Entry(path: path, data: payload))
         }
@@ -200,23 +270,32 @@ public enum ZipArchive {
         #endif
     }
 
-    private static func rawInflate(_ input: Data, expectedSize: Int) -> Data? {
+    private static func rawInflate(_ input: Data, expectedSize: Int, maxSize: Int) -> Data? {
         guard !input.isEmpty else { return Data() }
+        guard maxSize > 0 else { return nil }
         #if canImport(Compression)
-        var dstCapacity = max(expectedSize + 64, 4096)
-        for _ in 0..<4 {
+        let capLimit = maxSize + 1
+        var dstCapacity = min(max(expectedSize + 64, 4096), capLimit)
+        for _ in 0..<6 {
             let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: dstCapacity)
             let written = input.withUnsafeBytes { srcPtr -> Int in
                 guard let base = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
                 return compression_decode_buffer(dstBuffer, dstCapacity, base, input.count, nil, COMPRESSION_ZLIB)
             }
             if written > 0 && written < dstCapacity {
+                guard written <= maxSize else {
+                    dstBuffer.deallocate()
+                    return nil
+                }
                 let result = Data(bytes: dstBuffer, count: written)
                 dstBuffer.deallocate()
                 return result
             }
             dstBuffer.deallocate()
-            dstCapacity *= 4
+            if dstCapacity >= capLimit {
+                return nil
+            }
+            dstCapacity = min(dstCapacity * 4, capLimit)
         }
         return nil
         #else
@@ -225,7 +304,7 @@ public enum ZipArchive {
         defer { inflateEnd(&stream) }
 
         var output = Data()
-        output.reserveCapacity(max(expectedSize, input.count * 2))
+        output.reserveCapacity(min(max(expectedSize, input.count * 2), maxSize))
         let chunkSize = 16_384
         var chunk = [UInt8](repeating: 0, count: chunkSize)
 
@@ -240,6 +319,7 @@ public enum ZipArchive {
                 }
                 let produced = chunkSize - Int(stream.avail_out)
                 if produced > 0 {
+                    if output.count + produced > maxSize { return false }
                     output.append(contentsOf: chunk[0..<produced])
                 }
                 if rc == Z_STREAM_END { return true }

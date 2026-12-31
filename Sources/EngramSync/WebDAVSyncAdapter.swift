@@ -14,17 +14,21 @@ public struct WebDAVSyncConfig: Codable, Sendable, Equatable {
     /// Optional client-side end-to-end encryption passphrase (PBKDF2-HMAC-SHA512 + ChaCha20-Poly1305).
     /// When non-empty, all uploaded notes, tags, and blobs are sealed before leaving the device.
     public var encryptionPassphrase: String?
+    /// Must be explicitly `true` to allow non-TLS `http://` for non-loopback hosts.
+    public var allowInsecureHTTP: Bool
 
     public init(
         serverURL: String,
         username: String = "",
         password: String = "",
-        encryptionPassphrase: String? = nil
+        encryptionPassphrase: String? = nil,
+        allowInsecureHTTP: Bool = false
     ) {
         self.serverURL = serverURL
         self.username = username
         self.password = password
         self.encryptionPassphrase = encryptionPassphrase
+        self.allowInsecureHTTP = allowInsecureHTTP
     }
 }
 
@@ -65,16 +69,49 @@ public struct URLSessionWebDAVHTTPClient: WebDAVHTTPClient {
 }
 
 /// Universal cross-platform WebDAV sync adapter (Nextcloud, OwnCloud, Synology, Fastmail, Caddy, rclone)
-/// with optional client-side E2EE (PBKDF2-HMAC-SHA512 + ChaCha20-Poly1305) and deterministic 3-way merge.
+/// with anti-downgrade E2EE v2 (PBKDF2-HMAC-SHA512 + HKDF domain-separated subkeys + ChaCha20-Poly1305 AAD
+/// + HMAC-obfuscated blob names) and deterministic 3-way merge.
 public actor WebDAVSyncAdapter {
     public static let remoteName = "webdav"
 
     private struct RemoteManifest: Codable {
-        var version: Int = 1
+        var version: Int = 2
         var encrypted: Bool
         var saltBase64: String?
         var iterations: UInt32?
         var verifierBase64: String?
+    }
+
+    private struct LocalPin: Codable {
+        var version: Int
+        var encrypted: Bool
+        var saltBase64: String?
+        var iterations: UInt32?
+    }
+
+    private struct E2EEContext {
+        let version: Int
+        let masterKey: SymmetricKey
+        let notesKey: SymmetricKey
+        let blobsKey: SymmetricKey
+        let vaultKeysKey: SymmetricKey
+        let blobNameKey: SymmetricKey
+
+        init(version: Int, masterKey: SymmetricKey) {
+            self.version = version
+            self.masterKey = masterKey
+            if version >= 2 {
+                self.notesKey = VaultCrypto.deriveSubkey(from: masterKey, info: "webdav-v2-notes")
+                self.blobsKey = VaultCrypto.deriveSubkey(from: masterKey, info: "webdav-v2-blobs")
+                self.vaultKeysKey = VaultCrypto.deriveSubkey(from: masterKey, info: "webdav-v2-vaultkeys")
+                self.blobNameKey = VaultCrypto.deriveSubkey(from: masterKey, info: "webdav-v2-blobnames")
+            } else {
+                self.notesKey = masterKey
+                self.blobsKey = masterKey
+                self.vaultKeysKey = masterKey
+                self.blobNameKey = masterKey
+            }
+        }
     }
 
     public var config: WebDAVSyncConfig
@@ -105,8 +142,8 @@ public actor WebDAVSyncAdapter {
         try await ensureCollection(notesDir)
         try await ensureCollection(blobsDir)
 
-        // Resolve optional E2EE key via remote manifest (`engram-manifest.json`)
-        let e2eeKey = try await resolveOrCreateE2EEKey(baseURL: baseURL)
+        // Resolve and enforce pinned E2EE context via remote manifest (`engram-manifest.json`)
+        let e2ee = try await resolveOrCreateE2EEContext(baseURL: baseURL, engine: engine)
 
         // Load persisted base snapshots from SQLite `sync_base`
         let baseMetaMap = (try? await engine.reader.fetchAllSyncBaseMetadata(remote: Self.remoteName, entityKind: "note")) ?? [:]
@@ -120,14 +157,20 @@ public actor WebDAVSyncAdapter {
 
         // List remote note files via PROPFIND Depth: 1
         let remoteNoteFilenames = try await listCollectionFiles(notesDir)
+        let expectedExt = e2ee != nil ? ".enc" : ".json"
         var remoteSnapshots: [String: SyncNoteSnapshot] = [:]
-        for filename in remoteNoteFilenames where filename.hasSuffix(".json") || filename.hasSuffix(".enc") {
+        for filename in remoteNoteFilenames where filename.hasSuffix(expectedExt) {
+            let expectedID = String(filename.dropLast(expectedExt.count))
+            guard VaultCrypto.isValidSyncIdentifier(expectedID) else { continue }
             let fileURL = notesDir.appendingPathComponent(filename)
-            if let raw = try await getBytes(fileURL),
-               let plain = try unsealIfNeeded(raw, key: e2eeKey),
-               let snap = try? JSONDecoder().decode(SyncNoteSnapshot.self, from: plain) {
-                remoteSnapshots[snap.id] = snap
+            guard let raw = try await getBytes(fileURL) else { continue }
+            let plain = try unsealNote(raw, noteID: expectedID, ctx: e2ee)
+            let snap = try JSONDecoder().decode(SyncNoteSnapshot.self, from: plain)
+            // Enforce strict filename <-> note ID binding to prevent ciphertext swapping / replay
+            guard snap.id == expectedID, VaultCrypto.isValidSyncIdentifier(snap.id) else {
+                throw EngramError.syncError("WebDAV integrity check failed: note ID mismatch for \(filename).")
             }
+            remoteSnapshots[snap.id] = snap
         }
 
         // Gather local notes
@@ -153,7 +196,7 @@ public actor WebDAVSyncAdapter {
         let allIDs = Set(localSnapshots.keys).union(remoteSnapshots.keys)
         var changedIDs = Set<String>()
 
-        for id in allIDs {
+        for id in allIDs where VaultCrypto.isValidSyncIdentifier(id) {
             let local = localSnapshots[id]
             let remote = remoteSnapshots[id]
             let base = baseSnapshots[id]
@@ -176,7 +219,7 @@ public actor WebDAVSyncAdapter {
             }
 
             if result.needsUpload {
-                try await uploadNote(result.winner, to: notesDir, key: e2eeKey)
+                try await uploadNote(result.winner, to: notesDir, ctx: e2ee)
                 report.pushed += 1
             }
 
@@ -190,13 +233,16 @@ public actor WebDAVSyncAdapter {
                     locked: conflict.locked, cipher: conflict.cipher, keyID: conflict.keyID,
                     conflictOf: conflict.conflictOf, fieldVersions: conflict.fieldVersions
                 )
-                try await uploadNote(conflict, to: notesDir, key: e2eeKey)
+                try await uploadNote(conflict, to: notesDir, ctx: e2ee)
                 changedIDs.insert(conflict.id)
                 report.conflictsCreated += 1
                 report.pushed += 1
             }
 
-            if let baseData = try? JSONEncoder().encode(result.winner),
+            // Never store plaintext body in sync_base for locked notes
+            var baseToSave = result.winner
+            if baseToSave.locked { baseToSave.body = "" }
+            if let baseData = try? JSONEncoder().encode(baseToSave),
                let baseJSON = String(data: baseData, encoding: .utf8) {
                 try? await engine.writer.saveSyncBaseMetadata(
                     remote: Self.remoteName, entityKind: "note", entityID: id, baseMeta: baseJSON
@@ -205,28 +251,54 @@ public actor WebDAVSyncAdapter {
         }
 
         // Sync vault keys (`vault_keys.json` / `.enc`)
-        try await syncVaultKeys(engine: engine, baseURL: baseURL, key: e2eeKey)
+        try await syncVaultKeys(engine: engine, baseURL: baseURL, ctx: e2ee)
 
         // Sync attachments / blobs bidirectionally
         let remoteBlobs = Set(try await listCollectionFiles(blobsDir))
         let localHashes = (try? await engine.reader.allReferencedBlobHashes()) ?? []
         let encryptedHashes = Set((try? await engine.reader.listEncryptedBlobHashes()) ?? [])
-        for hash in localHashes.union(encryptedHashes) {
-            let name = e2eeKey != nil ? "\(hash).enc" : hash
-            if !remoteBlobs.contains(name), let raw = try? engine.blobStore.read(hash: hash) {
-                let payload = try sealIfNeeded(raw, key: e2eeKey)
-                try await putBytes(payload, to: blobsDir.appendingPathComponent(name))
+        let allLocalHashes = localHashes.union(encryptedHashes)
+
+        for hash in allLocalHashes where hash.count == 64 {
+            let remoteName = remoteBlobFilename(forHash: hash, ctx: e2ee)
+            if !remoteBlobs.contains(remoteName), let raw = try? engine.blobStore.read(hash: hash) {
+                let payload = try sealBlob(raw, hash: hash, ctx: e2ee)
+                try await putBytes(payload, to: blobsDir.appendingPathComponent(remoteName))
                 report.blobsSynced += 1
             }
         }
-        for file in remoteBlobs {
-            let cleanHash = file.hasSuffix(".enc") ? String(file.dropLast(4)) : file
-            guard cleanHash.count == 64, !engine.blobStore.exists(hash: cleanHash) else { continue }
-            if let raw = try await getBytes(blobsDir.appendingPathComponent(file)),
-               let plain = try unsealIfNeeded(raw, key: e2eeKey),
-               BlobStore.sha256Hex(plain).lowercased() == cleanHash.lowercased() {
-                _ = try? engine.blobStore.store(plain)
-                report.blobsSynced += 1
+
+        // Pull missing referenced blobs (and legacy unhashed filenames)
+        let neededHashes = Set(
+            localSnapshots.values.flatMap { $0.files.map { $0.blobHash.lowercased() } }
+                + remoteSnapshots.values.flatMap { $0.files.map { $0.blobHash.lowercased() } }
+        )
+        for hash in neededHashes where hash.count == 64 && !engine.blobStore.exists(hash: hash) {
+            let preferredName = remoteBlobFilename(forHash: hash, ctx: e2ee)
+            let legacyName = e2ee != nil ? "\(hash).enc" : hash
+            let candidate = remoteBlobs.contains(preferredName) ? preferredName : (remoteBlobs.contains(legacyName) ? legacyName : nil)
+            guard let file = candidate, let raw = try await getBytes(blobsDir.appendingPathComponent(file)) else { continue }
+            let plain = try unsealBlob(raw, hash: hash, ctx: e2ee)
+            guard BlobStore.sha256Hex(plain).lowercased() == hash else {
+                throw EngramError.syncError("WebDAV blob integrity check failed for \(hash).")
+            }
+            _ = try? engine.blobStore.store(plain)
+            report.blobsSynced += 1
+        }
+        // Also pull any unreferenced plaintext/v1 blobs by hash filename for backwards compatibility
+        if e2ee == nil || e2ee?.version == 1 {
+            for file in remoteBlobs {
+                let cleanHash = file.hasSuffix(".enc") ? String(file.dropLast(4)) : file
+                guard cleanHash.count == 64,
+                      VaultCrypto.isValidSyncIdentifier(cleanHash),
+                      !engine.blobStore.exists(hash: cleanHash) else { continue }
+                if let raw = try await getBytes(blobsDir.appendingPathComponent(file)) {
+                    let plain = try unsealBlob(raw, hash: cleanHash, ctx: e2ee)
+                    if BlobStore.sha256Hex(plain).lowercased() == cleanHash.lowercased() {
+                        _ = try? engine.blobStore.store(plain)
+                        report.blobsSynced += 1
+                    }
+                }
             }
         }
 
@@ -238,103 +310,218 @@ public actor WebDAVSyncAdapter {
         return report
     }
 
-    // MARK: - E2EE Key Verification
+    // MARK: - Anti-Downgrade E2EE Key Verification & Pinning
 
-    private func resolveOrCreateE2EEKey(baseURL: URL) async throws -> SymmetricKey? {
+    private func pinRemoteKey(for baseURL: URL) -> String {
+        "webdav-pin:\(baseURL.absoluteString.lowercased())"
+    }
+
+    private func loadLocalPin(engine: EngramEngine, baseURL: URL) async -> LocalPin? {
+        let map = (try? await engine.reader.fetchAllSyncBaseMetadata(remote: pinRemoteKey(for: baseURL), entityKind: "manifest")) ?? [:]
+        guard let json = map["pin"], let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(LocalPin.self, from: data)
+    }
+
+    private func saveLocalPin(_ pin: LocalPin, engine: EngramEngine, baseURL: URL) async {
+        if let data = try? JSONEncoder().encode(pin), let json = String(data: data, encoding: .utf8) {
+            try? await engine.writer.saveSyncBaseMetadata(
+                remote: pinRemoteKey(for: baseURL), entityKind: "manifest", entityID: "pin", baseMeta: json
+            )
+        }
+    }
+
+    private func resolveOrCreateE2EEContext(baseURL: URL, engine: EngramEngine) async throws -> E2EEContext? {
         let passphrase = config.encryptionPassphrase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let manifestURL = baseURL.appendingPathComponent("engram-manifest.json")
+        let localPin = await loadLocalPin(engine: engine, baseURL: baseURL)
 
-        if let existingData = try await getBytes(manifestURL),
-           let manifest = try? JSONDecoder().decode(RemoteManifest.self, from: existingData) {
-            if manifest.encrypted {
-                guard !passphrase.isEmpty else {
-                    throw EngramError.syncError("This WebDAV sync folder is end-to-end encrypted. Enter your Sync Encryption Passphrase.")
+        if let existingData = try await getBytes(manifestURL) {
+            // Never fall through to overwrite a corrupted or malformed manifest!
+            guard let manifest = try? JSONDecoder().decode(RemoteManifest.self, from: existingData) else {
+                throw EngramError.syncError("Corrupt WebDAV sync manifest. Refusing to overwrite remote configuration.")
+            }
+
+            // Anti-downgrade enforcement: NEVER downgrade to plaintext if user set a passphrase OR local pin requires E2EE
+            if !manifest.encrypted {
+                if !passphrase.isEmpty {
+                    throw EngramError.syncError("Encryption mismatch: remote WebDAV folder is unencrypted, but an E2EE passphrase is configured. Refusing to upload plaintext.")
                 }
-                guard let saltB64 = manifest.saltBase64, let salt = Data(base64Encoded: saltB64),
-                      let verB64 = manifest.verifierBase64, let verifier = Data(base64Encoded: verB64) else {
-                    throw EngramError.syncError("Corrupt WebDAV encryption manifest.")
+                if localPin?.encrypted == true {
+                    throw EngramError.syncError("WebDAV encryption downgrade detected! Remote manifest switched from encrypted to plaintext. Sync aborted.")
                 }
-                let key = try VaultCrypto.deriveKEK(
-                    password: passphrase,
-                    salt: salt,
-                    iterations: manifest.iterations ?? VaultCrypto.defaultIterations
-                )
-                guard let opened = try? VaultCrypto.openBytes(verifier, using: key),
+                if localPin == nil {
+                    await saveLocalPin(LocalPin(version: manifest.version, encrypted: false), engine: engine, baseURL: baseURL)
+                }
+                return nil
+            }
+
+            guard !passphrase.isEmpty else {
+                throw EngramError.syncError("This WebDAV sync folder is end-to-end encrypted. Enter your Sync Encryption Passphrase.")
+            }
+            guard let saltB64 = manifest.saltBase64, let salt = Data(base64Encoded: saltB64), salt.count >= 16,
+                  let verB64 = manifest.verifierBase64, let verifier = Data(base64Encoded: verB64) else {
+                throw EngramError.syncError("Corrupt WebDAV encryption manifest.")
+            }
+            let iters = manifest.iterations ?? VaultCrypto.defaultIterations
+            guard iters >= VaultCrypto.minAllowedIterations, iters <= VaultCrypto.maxAllowedIterations else {
+                throw EngramError.syncError("Unsupported WebDAV KDF iteration count (\(iters)).")
+            }
+            // Enforce pinned salt/iterations if already initialized locally
+            if let pin = localPin, pin.encrypted {
+                if let pinnedSalt = pin.saltBase64, pinnedSalt != saltB64 {
+                    throw EngramError.syncError("WebDAV encryption salt changed unexpectedly. Sync aborted to protect against tampering.")
+                }
+                if let pinnedIters = pin.iterations, pinnedIters != iters {
+                    throw EngramError.syncError("WebDAV KDF parameters changed unexpectedly. Sync aborted.")
+                }
+            }
+
+            let masterKey = try VaultCrypto.deriveKEK(password: passphrase, salt: salt, iterations: iters)
+            if manifest.version >= 2 {
+                let manifestKey = VaultCrypto.deriveSubkey(from: masterKey, info: "webdav-v2-manifest")
+                let aad = Data("engram-webdav-e2ee-v2|\(saltB64)|\(iters)".utf8)
+                guard let opened = try? VaultCrypto.openBytes(verifier, using: manifestKey, authenticating: aad),
+                      opened == Data("engram-webdav-e2ee-v2".utf8) else {
+                    throw EngramError.invalidPassword
+                }
+            } else {
+                guard let opened = try? VaultCrypto.openBytes(verifier, using: masterKey),
                       opened == Data("engram-webdav-e2ee-v1".utf8) else {
                     throw EngramError.invalidPassword
                 }
-                return key
-            } else {
-                return nil
             }
+
+            let ctx = E2EEContext(version: manifest.version, masterKey: masterKey)
+            if localPin == nil {
+                await saveLocalPin(LocalPin(version: manifest.version, encrypted: true, saltBase64: saltB64, iterations: iters), engine: engine, baseURL: baseURL)
+            }
+            return ctx
         }
 
-        // First-time initialization of remote manifest
+        // Manifest genuinely returned HTTP 404: refuse re-init if a local encrypted pin already exists!
+        if localPin?.encrypted == true {
+            throw EngramError.syncError("WebDAV encryption manifest is missing from a previously encrypted remote. Sync aborted to prevent downgrade.")
+        }
+
+        // First-time initialization of remote manifest (v2 with domain-separated subkeys & AAD)
         if !passphrase.isEmpty {
+            let clampedIters = max(VaultCrypto.minAllowedIterations, min(kdfIterations, VaultCrypto.maxAllowedIterations))
             let salt = VaultCrypto.randomBytes(32)
-            let key = try VaultCrypto.deriveKEK(password: passphrase, salt: salt, iterations: kdfIterations)
-            let verifier = try VaultCrypto.sealBytes(Data("engram-webdav-e2ee-v1".utf8), using: key)
+            let saltB64 = salt.base64EncodedString()
+            let masterKey = try VaultCrypto.deriveKEK(password: passphrase, salt: salt, iterations: clampedIters)
+            let manifestKey = VaultCrypto.deriveSubkey(from: masterKey, info: "webdav-v2-manifest")
+            let aad = Data("engram-webdav-e2ee-v2|\(saltB64)|\(clampedIters)".utf8)
+            let verifier = try VaultCrypto.sealBytes(Data("engram-webdav-e2ee-v2".utf8), using: manifestKey, authenticating: aad)
             let manifest = RemoteManifest(
-                version: 1,
+                version: 2,
                 encrypted: true,
-                saltBase64: salt.base64EncodedString(),
-                iterations: kdfIterations,
+                saltBase64: saltB64,
+                iterations: clampedIters,
                 verifierBase64: verifier.base64EncodedString()
             )
             let data = try JSONEncoder().encode(manifest)
             try await putBytes(data, to: manifestURL)
-            return key
+            await saveLocalPin(LocalPin(version: 2, encrypted: true, saltBase64: saltB64, iterations: clampedIters), engine: engine, baseURL: baseURL)
+            return E2EEContext(version: 2, masterKey: masterKey)
         } else {
-            let manifest = RemoteManifest(version: 1, encrypted: false)
+            let manifest = RemoteManifest(version: 2, encrypted: false)
             let data = try JSONEncoder().encode(manifest)
             try await putBytes(data, to: manifestURL)
+            await saveLocalPin(LocalPin(version: 2, encrypted: false), engine: engine, baseURL: baseURL)
             return nil
         }
     }
 
-    private func syncVaultKeys(engine: EngramEngine, baseURL: URL, key: SymmetricKey?) async throws {
-        let name = key != nil ? "vault_keys.enc" : "vault_keys.json"
+    private func syncVaultKeys(engine: EngramEngine, baseURL: URL, ctx: E2EEContext?) async throws {
+        let name = ctx != nil ? "vault_keys.enc" : "vault_keys.json"
         let url = baseURL.appendingPathComponent(name)
         var merged: [String: VaultKeyRecord] = [:]
 
-        if let raw = try await getBytes(url),
-           let plain = try unsealIfNeeded(raw, key: key),
-           let remoteKeys = try? JSONDecoder().decode([VaultKeyRecord].self, from: plain) {
-            for rk in remoteKeys { merged[rk.keyID] = rk }
-        }
-        let localKeys = (try? await engine.reader.listVaultKeys()) ?? []
-        for lk in localKeys {
-            if let existing = merged[lk.keyID] {
-                if lk.modifiedAt >= existing.modifiedAt { merged[lk.keyID] = lk }
+        if let raw = try await getBytes(url) {
+            let plain: Data
+            if let ctx {
+                let aad = ctx.version >= 2 ? Data("vault_keys".utf8) : Data()
+                plain = try VaultCrypto.openBytes(raw, using: ctx.vaultKeysKey, authenticating: aad)
             } else {
-                merged[lk.keyID] = lk
+                plain = raw
+            }
+            let remoteKeys = try JSONDecoder().decode([VaultKeyRecord].self, from: plain)
+            for rk in remoteKeys where VaultCrypto.isValidSyncIdentifier(rk.keyID) {
+                merged[rk.keyID] = rk
             }
         }
+        let localKeys = (try? await engine.reader.listVaultKeys()) ?? []
+        let localByID = Dictionary(uniqueKeysWithValues: localKeys.map { ($0.keyID, $0) })
+        // Local vault keys are authoritative for existing keyIDs (prevents untrusted overwrite)
+        for lk in localKeys {
+            merged[lk.keyID] = lk
+        }
 
-        for rec in merged.values {
-            try? await engine.writer.saveVaultKey(rec)
+        for rec in merged.values where localByID[rec.keyID] == nil {
+            try? await engine.writer.saveRemoteVaultKey(rec)
         }
         if !merged.isEmpty {
             let encoded = try JSONEncoder().encode(Array(merged.values))
-            try await putBytes(try sealIfNeeded(encoded, key: key), to: url)
+            let payload: Data
+            if let ctx {
+                let aad = ctx.version >= 2 ? Data("vault_keys".utf8) : Data()
+                payload = try VaultCrypto.sealBytes(encoded, using: ctx.vaultKeysKey, authenticating: aad)
+            } else {
+                payload = encoded
+            }
+            try await putBytes(payload, to: url)
         }
     }
 
-    private func uploadNote(_ snap: SyncNoteSnapshot, to notesDir: URL, key: SymmetricKey?) async throws {
-        let ext = key != nil ? "enc" : "json"
+    private func uploadNote(_ snap: SyncNoteSnapshot, to notesDir: URL, ctx: E2EEContext?) async throws {
+        guard VaultCrypto.isValidSyncIdentifier(snap.id) else {
+            throw EngramError.syncError("Refusing to upload note with invalid identifier.")
+        }
+        let ext = ctx != nil ? "enc" : "json"
         let data = try JSONEncoder().encode(snap)
-        let payload = try sealIfNeeded(data, key: key)
+        let payload: Data
+        if let ctx {
+            let aad = ctx.version >= 2 ? Data("note:\(snap.id)".utf8) : Data()
+            payload = try VaultCrypto.sealBytes(data, using: ctx.notesKey, authenticating: aad)
+        } else {
+            payload = data
+        }
         try await putBytes(payload, to: notesDir.appendingPathComponent("\(snap.id).\(ext)"))
     }
 
-    private func sealIfNeeded(_ data: Data, key: SymmetricKey?) throws -> Data {
-        guard let key else { return data }
-        return try VaultCrypto.sealBytes(data, using: key)
+    private func unsealNote(_ raw: Data, noteID: String, ctx: E2EEContext?) throws -> Data {
+        guard let ctx else { return raw }
+        let aad = ctx.version >= 2 ? Data("note:\(noteID)".utf8) : Data()
+        do {
+            return try VaultCrypto.openBytes(raw, using: ctx.notesKey, authenticating: aad)
+        } catch {
+            throw EngramError.syncError("WebDAV decryption failed for note \(noteID) — ciphertext tampered or mismatched.")
+        }
     }
 
-    private func unsealIfNeeded(_ data: Data, key: SymmetricKey?) throws -> Data? {
-        guard let key else { return data }
-        return try? VaultCrypto.openBytes(data, using: key)
+    private func remoteBlobFilename(forHash hash: String, ctx: E2EEContext?) -> String {
+        let lower = hash.lowercased()
+        guard let ctx else { return lower }
+        if ctx.version >= 2 {
+            return VaultCrypto.hmacSHA256Hex(key: ctx.blobNameKey, data: Data(lower.utf8)) + ".enc"
+        }
+        return "\(lower).enc"
+    }
+
+    private func sealBlob(_ data: Data, hash: String, ctx: E2EEContext?) throws -> Data {
+        guard let ctx else { return data }
+        let aad = ctx.version >= 2 ? Data("blob:\(hash.lowercased())".utf8) : Data()
+        return try VaultCrypto.sealBytes(data, using: ctx.blobsKey, authenticating: aad)
+    }
+
+    private func unsealBlob(_ raw: Data, hash: String, ctx: E2EEContext?) throws -> Data {
+        guard let ctx else { return raw }
+        let aad = ctx.version >= 2 ? Data("blob:\(hash.lowercased())".utf8) : Data()
+        do {
+            return try VaultCrypto.openBytes(raw, using: ctx.blobsKey, authenticating: aad)
+        } catch {
+            throw EngramError.syncError("WebDAV blob decryption failed for \(hash).")
+        }
     }
 
     // MARK: - WebDAV HTTP Primitives
@@ -345,8 +532,16 @@ public actor WebDAVSyncAdapter {
             throw EngramError.syncError("WebDAV Server URL is required.")
         }
         if !trimmed.hasSuffix("/") { trimmed += "/" }
-        guard let url = URL(string: trimmed) else {
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
             throw EngramError.syncError("Invalid WebDAV Server URL: \(trimmed)")
+        }
+        let isLoopback = (host == "localhost" || host == "127.0.0.1" || host == "::1")
+        if scheme == "http" {
+            guard isLoopback || config.allowInsecureHTTP else {
+                throw EngramError.syncError("WebDAV requires HTTPS to protect credentials and notes in transit.")
+            }
+        } else if scheme != "https" {
+            throw EngramError.syncError("Unsupported WebDAV URL scheme: \(scheme)")
         }
         return url
     }
@@ -365,7 +560,6 @@ public actor WebDAVSyncAdapter {
     private func ensureCollection(_ url: URL) async throws {
         let req = makeRequest(url, method: "MKCOL")
         let (_, status) = try await http.send(req)
-        // 201 Created, 405 Method Not Allowed / 301 / 200 already exists
         if status == 401 || status == 403 {
             throw EngramError.syncError("WebDAV authentication failed (HTTP \(status)).")
         }

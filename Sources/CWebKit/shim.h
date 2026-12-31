@@ -53,8 +53,72 @@ static inline gboolean engram_web_block_context_menu(
     return FALSE; // Keep native copy/paste/spellcheck context menu inside editor
 }
 
+static inline gboolean engram_webkit_editor_nav_policy(
+    WebKitWebView *web_view,
+    WebKitPolicyDecision *decision,
+    WebKitPolicyDecisionType decision_type,
+    gpointer user_data
+) {
+    (void)web_view;
+    (void)user_data;
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
+            WEBKIT_NAVIGATION_POLICY_DECISION(decision)
+        );
+        if (action) {
+            WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+            const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+            if (uri && (strncmp(uri, "engram://local/", 15) == 0 || strcmp(uri, "about:blank") == 0)) {
+                return FALSE;
+            }
+        }
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static inline GtkWidget *engram_webkit_view_new(void) {
-    GtkWidget *wv = webkit_web_view_new();
+    // Ephemeral network session keeps the local Markdown editor completely isolated
+    // from persistent cookies/cache and from any external authentication sessions.
+    WebKitNetworkSession *session = webkit_network_session_new_ephemeral();
+    webkit_network_session_set_persistent_credential_storage_enabled(session, FALSE);
+    GtkWidget *wv = GTK_WIDGET(g_object_new(
+        WEBKIT_TYPE_WEB_VIEW,
+        "network-session", session,
+        NULL
+    ));
+    g_object_unref(session);
+
+    WebKitSettings *settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
+    if (settings) {
+        webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
+        webkit_settings_set_enable_back_forward_navigation_gestures(settings, FALSE);
+        webkit_settings_set_enable_javascript(settings, TRUE);
+        webkit_settings_set_enable_developer_extras(settings, FALSE);
+        webkit_settings_set_allow_file_access_from_file_urls(settings, FALSE);
+        webkit_settings_set_allow_universal_access_from_file_urls(settings, FALSE);
+    }
+    // Block all external/drag-and-drop navigations so the engram JS bridge is never exposed
+    g_signal_connect(wv, "decide-policy", G_CALLBACK(engram_webkit_editor_nav_policy), NULL);
+    return wv;
+}
+
+static inline GtkWidget *engram_webkit_auth_view_new(void) {
+    // Dedicated ephemeral session for Apple ID sign-in so cookies/tokens never persist to disk
+    WebKitNetworkSession *session = webkit_network_session_new_ephemeral();
+    webkit_network_session_set_persistent_credential_storage_enabled(session, FALSE);
+    GtkWidget *wv = GTK_WIDGET(g_object_new(
+        WEBKIT_TYPE_WEB_VIEW,
+        "network-session", session,
+        NULL
+    ));
+    g_object_unref(session);
+
     WebKitSettings *settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
     if (settings) {
         webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
@@ -132,6 +196,10 @@ static inline gboolean engram_webkit_nav_policy_trampoline(
     (void)web_view;
     EngramWebBridge *b = (EngramWebBridge *)user_data;
     if (!b || !b->cb) return FALSE;
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
         WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
             WEBKIT_NAVIGATION_POLICY_DECISION(decision)
@@ -140,11 +208,19 @@ static inline gboolean engram_webkit_nav_policy_trampoline(
             WebKitURIRequest *req = webkit_navigation_action_get_request(action);
             const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
             if (uri) {
-                b->cb(uri, b->ctx);
-                if (strstr(uri, "ckWebAuthToken=") != NULL) {
+                int is_callback =
+                    strncmp(uri, "https://engram.local/cloudkit-auth", 34) == 0 ||
+                    strncmp(uri, "https://engram.local/auth", 25) == 0;
+                if (is_callback) {
+                    b->cb(uri, b->ctx);
                     webkit_policy_decision_ignore(decision);
                     return TRUE;
                 }
+                if (strncmp(uri, "https://", 8) != 0 && strcmp(uri, "about:blank") != 0) {
+                    webkit_policy_decision_ignore(decision);
+                    return TRUE;
+                }
+                b->cb(uri, b->ctx);
             }
         }
     }

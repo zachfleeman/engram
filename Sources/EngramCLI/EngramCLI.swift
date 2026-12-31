@@ -163,6 +163,7 @@ struct EngramCLIMain {
         var webDAVUsername: String?
         var webDAVPassword: String?
         var webDAVEncryptionPassphrase: String?
+        var webDAVConnected: Bool?
         var linkedVaultPath: String?
         var folderSyncPath: String?
     }
@@ -206,8 +207,8 @@ struct EngramCLIMain {
 
         case "webdav":
             let url = (cfg.webDAVServerURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !url.isEmpty else {
-                print("WebDAV server URL not configured.")
+            guard !url.isEmpty, cfg.webDAVConnected != false else {
+                print("WebDAV sync not connected.")
                 return
             }
             let password = LinuxSecretStore.lookup(account: LinuxSecretStore.webDAVPasswordAccount)
@@ -249,10 +250,38 @@ struct EngramCLIMain {
             print("Sync is off.")
         }
         #else
-        let folder = FolderSyncAdapter.defaultICloudDriveURL().path
-        let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: folder))
-        let report = try await adapter.syncPersisted(engine: engine)
-        print("Sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+        struct CLIApplePrefs: Decodable {
+            var syncMode: String?
+            var linkedVaultPath: String?
+            var folderSyncPath: String?
+        }
+        let defaultsKey = "com.zfleeman.engram.preferences.v1"
+        let rawData = UserDefaults(suiteName: EngramCoreVersion.bundleIdentifier)?.data(forKey: defaultsKey)
+            ?? UserDefaults.standard.data(forKey: defaultsKey)
+        let applePrefs = rawData.flatMap { try? JSONDecoder().decode(CLIApplePrefs.self, from: $0) }
+        let mode = applePrefs?.syncMode ?? "none"
+        switch mode {
+        case "linkedFolder":
+            let path = applePrefs?.linkedVaultPath ?? ""
+            guard !path.isEmpty else {
+                print("Linked folder not configured.")
+                return
+            }
+            let mirror = VaultMirrorAdapter(vaultURL: URL(fileURLWithPath: path, isDirectory: true))
+            let report = try await mirror.sync(engine: engine)
+            print("Linked folder sync complete: pulled=\(report.imported + report.updatedFromDisk) pushed=\(report.exported + report.updatedToDisk)")
+        case "folderSync":
+            let path = (applePrefs?.folderSyncPath).flatMap { $0.isEmpty ? nil : $0 } ?? FolderSyncAdapter.defaultICloudDriveURL().path
+            let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: path))
+            let report = try await adapter.syncPersisted(engine: engine)
+            print("Folder sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+        case "icloud":
+            print("iCloud sync runs automatically inside the Engram app via native CloudKit. Pass an explicit folder path to run Folder Sync.")
+        case "webdav":
+            print("WebDAV sync runs inside the Engram app using Keychain-protected credentials.")
+        default:
+            print("Sync is off. Configure sync in Engram Settings or pass an explicit folder: engram-cli sync <folder>")
+        }
         #endif
     }
 

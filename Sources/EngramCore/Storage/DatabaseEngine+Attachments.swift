@@ -74,10 +74,11 @@ public extension DatabaseWriter {
     }
 
     func renameAttachment(id: String, newFilename: String) throws {
+        let safe = BlobStore.sanitizeFilename(newFilename)
         try executeAttachmentTransaction { conn in
             try conn.run(
                 "UPDATE attachments SET filename = ? WHERE id = ?;",
-                bindings: [.text(newFilename), .text(id)]
+                bindings: [.text(safe), .text(id)]
             )
         }
     }

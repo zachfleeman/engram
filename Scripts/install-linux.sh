@@ -75,7 +75,7 @@ After=network-online.target
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
-ExecCondition=/bin/sh -c '! pgrep -x engram-bin >/dev/null 2>&1'
+ExecCondition=/bin/sh -c '! pgrep -u "$(id -u)" -x engram-bin >/dev/null 2>&1'
 ExecStart=${BIN_DIR}/engram-cli sync
 EOF
 

@@ -113,6 +113,18 @@ public enum PlatformURLOpener {
         }
         #endif
     }
+
+    /// Opens an untrusted link originating from Markdown note content or canvas link cards.
+    /// Strictly allowlists `https`, `http`, and `mailto` so notes cannot silently launch `file://` or `smb://`.
+    @MainActor
+    public static func openExternalLink(_ url: URL) {
+        guard EngramURLAction.isSafeMarkdownLinkURL(url) else { return }
+        #if os(macOS)
+        NSWorkspace.shared.open(url)
+        #else
+        UIApplication.shared.open(url)
+        #endif
+    }
 }
 
 #if os(iOS)
