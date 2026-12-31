@@ -42,8 +42,8 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private var navHistory: [String] = []
     private var navIndex: Int = -1
     private var isNavigatingHistory = false
-    private var omarchySnapshot: OmarchyTheme.Snapshot? = OmarchyTheme.loadCurrent()
-    private var omarchyPollTimerID: guint = 0
+    private var systemThemeSnapshot: SystemThemeProvider.Snapshot? = SystemThemeProvider.loadActive()
+    private var systemThemePollTimerID: guint = 0
 
     func run() {
         gtkApp = adw_application_new("com.zfleeman.engram", GApplicationFlags(rawValue: 0))
@@ -136,7 +136,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
         wireCallbacks()
         registerActionsAndShortcuts()
         applyThemeAndAppearance()
-        startOmarchyThemeWatcher()
+        startSystemThemeWatcher()
         applyLayoutMode(preferences.layoutMode)
         noteList.configure(
             density: preferences.listDensity,
@@ -156,37 +156,32 @@ final class EngramLinuxApplication: @unchecked Sendable {
     }
 
     private func activeTheme() -> EngramTheme {
-        preferences.resolvedTheme(systemIsDark: systemIsDark(), omarchyTheme: omarchySnapshot?.theme)
+        preferences.resolvedTheme(systemIsDark: systemIsDark(), externalSystemTheme: systemThemeSnapshot?.theme)
     }
 
-    private func startOmarchyThemeWatcher() {
-        guard OmarchyTheme.isAvailable else { return }
-        scheduleNextOmarchyCheck()
+    private func startSystemThemeWatcher() {
+        scheduleNextSystemThemeCheck()
     }
 
-    private func scheduleNextOmarchyCheck() {
-        omarchyPollTimerID = scheduleGTKTimeout(ms: 1500) { [weak self] in
+    private func scheduleNextSystemThemeCheck() {
+        systemThemePollTimerID = scheduleGTKTimeout(ms: 1500) { [weak self] in
             guard let self else { return }
-            self.omarchyPollTimerID = 0
-            if let gen = OmarchyTheme.currentGenerationToken(),
-               gen != self.omarchySnapshot?.generation {
-                if let updated = OmarchyTheme.loadCurrent() {
-                    self.omarchySnapshot = updated
-                    if self.preferences.followOmarchyTheme {
-                        self.applyThemeAndAppearance()
-                    }
+            self.systemThemePollTimerID = 0
+            let fp = SystemThemeProvider.currentFingerprint()
+            if fp != self.systemThemeSnapshot?.fingerprint {
+                self.systemThemeSnapshot = SystemThemeProvider.loadActive()
+                if self.preferences.followSystemTheme {
+                    self.applyThemeAndAppearance()
                 }
             }
-            self.scheduleNextOmarchyCheck()
+            self.scheduleNextSystemThemeCheck()
         }
     }
 
     private func applyThemeAndAppearance() {
         let styleMgr = adw_style_manager_get_default()!
         let theme = activeTheme()
-        if preferences.followOmarchyTheme, omarchySnapshot != nil {
-            adw_style_manager_set_color_scheme(styleMgr, theme.isDark ? ADW_COLOR_SCHEME_FORCE_DARK : ADW_COLOR_SCHEME_FORCE_LIGHT)
-        } else if preferences.followSystemAppearance {
+        if preferences.followSystemTheme && systemThemeSnapshot == nil {
             adw_style_manager_set_color_scheme(styleMgr, ADW_COLOR_SCHEME_DEFAULT)
         } else {
             adw_style_manager_set_color_scheme(styleMgr, theme.isDark ? ADW_COLOR_SCHEME_FORCE_DARK : ADW_COLOR_SCHEME_FORCE_LIGHT)
@@ -1136,14 +1131,12 @@ final class EngramLinuxApplication: @unchecked Sendable {
     // MARK: - Preferences, Sync, Export & Backup
 
     private func openPreferences() {
-        if let latest = OmarchyTheme.loadCurrent() {
-            omarchySnapshot = latest
-        }
+        systemThemeSnapshot = SystemThemeProvider.loadActive()
         EngramDialogs.presentPreferences(
             parent: window,
             window: engram_as_window(window),
             preferences: preferences,
-            omarchyThemeName: omarchySnapshot?.displayName,
+            systemThemeDescription: systemThemeSnapshot?.subtitleDescription,
             hasVault: hasConfiguredVault,
             vaultHint: vaultHint,
             lastSyncSummary: lastSyncSummary,

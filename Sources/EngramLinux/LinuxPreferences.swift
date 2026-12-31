@@ -2,8 +2,7 @@ import Foundation
 import EngramCore
 
 struct LinuxPreferences: Codable, Equatable {
-    var followOmarchyTheme: Bool = OmarchyTheme.isAvailable
-    var followSystemAppearance: Bool = true
+    var followSystemTheme: Bool = true
     var lightThemeID: String = EngramTheme.graphite.id
     var darkThemeID: String = EngramTheme.darkGraphite.id
     var typography: TypographySettings = TypographySettings(
@@ -34,13 +33,22 @@ struct LinuxPreferences: Codable, Equatable {
     var sidebarWidth: Int32 = 220
     var noteListWidth: Int32 = 290
 
+    enum CodingKeys: String, CodingKey {
+        case followSystemTheme
+        case followSystemAppearance // legacy migration key
+        case lightThemeID, darkThemeID, typography, sortOrder, listDensity, showTagsInList
+        case layoutMode, linkedVaultPath, folderSyncPath, lastNoteID
+        case windowWidth, windowHeight, sidebarWidth, noteListWidth
+    }
+
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let def = LinuxPreferences()
-        followOmarchyTheme = (try? c.decodeIfPresent(Bool.self, forKey: .followOmarchyTheme)) ?? def.followOmarchyTheme
-        followSystemAppearance = (try? c.decodeIfPresent(Bool.self, forKey: .followSystemAppearance)) ?? def.followSystemAppearance
+        followSystemTheme = (try? c.decodeIfPresent(Bool.self, forKey: .followSystemTheme))
+            ?? (try? c.decodeIfPresent(Bool.self, forKey: .followSystemAppearance))
+            ?? def.followSystemTheme
         lightThemeID = (try? c.decodeIfPresent(String.self, forKey: .lightThemeID)) ?? def.lightThemeID
         darkThemeID = (try? c.decodeIfPresent(String.self, forKey: .darkThemeID)) ?? def.darkThemeID
         typography = (try? c.decodeIfPresent(TypographySettings.self, forKey: .typography)) ?? def.typography
@@ -57,11 +65,30 @@ struct LinuxPreferences: Codable, Equatable {
         noteListWidth = (try? c.decodeIfPresent(Int32.self, forKey: .noteListWidth)) ?? def.noteListWidth
     }
 
-    func resolvedTheme(systemIsDark: Bool, omarchyTheme: EngramTheme? = nil) -> EngramTheme {
-        if followOmarchyTheme, let omarchyTheme {
-            return omarchyTheme
-        }
-        if followSystemAppearance {
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(followSystemTheme, forKey: .followSystemTheme)
+        try c.encode(lightThemeID, forKey: .lightThemeID)
+        try c.encode(darkThemeID, forKey: .darkThemeID)
+        try c.encode(typography, forKey: .typography)
+        try c.encode(sortOrder, forKey: .sortOrder)
+        try c.encode(listDensity, forKey: .listDensity)
+        try c.encode(showTagsInList, forKey: .showTagsInList)
+        try c.encode(layoutMode, forKey: .layoutMode)
+        try c.encodeIfPresent(linkedVaultPath, forKey: .linkedVaultPath)
+        try c.encodeIfPresent(folderSyncPath, forKey: .folderSyncPath)
+        try c.encodeIfPresent(lastNoteID, forKey: .lastNoteID)
+        try c.encode(windowWidth, forKey: .windowWidth)
+        try c.encode(windowHeight, forKey: .windowHeight)
+        try c.encode(sidebarWidth, forKey: .sidebarWidth)
+        try c.encode(noteListWidth, forKey: .noteListWidth)
+    }
+
+    func resolvedTheme(systemIsDark: Bool, externalSystemTheme: EngramTheme? = nil) -> EngramTheme {
+        if followSystemTheme {
+            if let externalSystemTheme {
+                return externalSystemTheme
+            }
             return EngramTheme.theme(id: systemIsDark ? darkThemeID : lightThemeID)
         }
         return EngramTheme.theme(id: lightThemeID)

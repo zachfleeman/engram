@@ -11,7 +11,7 @@ enum EngramDialogs {
         parent: UnsafeMutablePointer<GtkWidget>,
         window: UnsafeMutablePointer<GtkWindow>,
         preferences: LinuxPreferences,
-        omarchyThemeName: String?,
+        systemThemeDescription: String?,
         hasVault: Bool,
         vaultHint: String?,
         lastSyncSummary: String,
@@ -41,25 +41,18 @@ enum EngramDialogs {
         let themeGroup = adw_preferences_group_new()!
         adw_preferences_group_set_title(engram_as_adw_preferences_group(themeGroup), "Theme")
 
-        let omarchyAvailable = (omarchyThemeName != nil)
-        let omarchyRow = adw_switch_row_new()!
-        adw_preferences_row_set_title(engram_as_adw_preferences_row(omarchyRow), "Follow Omarchy Theme")
-        adw_action_row_set_subtitle(
-            engram_as_adw_action_row(omarchyRow),
-            omarchyThemeName.map { "Live sync with Omarchy (\($0))" } ?? "Not detected"
-        )
-        adw_switch_row_set_active(engram_as_adw_switch_row(omarchyRow), (omarchyAvailable && prefs.followOmarchyTheme) ? 1 : 0)
-        gtk_widget_set_visible(omarchyRow, omarchyAvailable ? 1 : 0)
-
+        let hasExternalEngine = (systemThemeDescription != nil)
         let followRow = adw_switch_row_new()!
-        adw_preferences_row_set_title(engram_as_adw_preferences_row(followRow), "Follow System Appearance")
-        adw_action_row_set_subtitle(engram_as_adw_action_row(followRow), "Automatically switch between Light and Dark palettes")
-        adw_switch_row_set_active(engram_as_adw_switch_row(followRow), prefs.followSystemAppearance ? 1 : 0)
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(followRow), "Follow System Theme")
+        adw_action_row_set_subtitle(
+            engram_as_adw_action_row(followRow),
+            systemThemeDescription ?? "Automatically switch between Light and Dark palettes"
+        )
+        adw_switch_row_set_active(engram_as_adw_switch_row(followRow), prefs.followSystemTheme ? 1 : 0)
 
         let lightList = engram_string_list_new_empty()!
         for t in lightThemes { gtk_string_list_append(lightList, t.name) }
         let lightRow = adw_combo_row_new()!
-        adw_preferences_row_set_title(engram_as_adw_preferences_row(lightRow), prefs.followSystemAppearance ? "Light Theme" : "Theme")
         adw_combo_row_set_model(engram_as_adw_combo_row(lightRow), engram_as_list_model(rawPtr(lightList)))
         if let idx = lightThemes.firstIndex(where: { $0.id == prefs.lightThemeID }) {
             adw_combo_row_set_selected(engram_as_adw_combo_row(lightRow), guint(idx))
@@ -75,21 +68,23 @@ enum EngramDialogs {
         }
 
         func updateThemeRowVisibility() {
-            let usingOmarchy = omarchyAvailable && prefs.followOmarchyTheme
-            gtk_widget_set_visible(followRow, usingOmarchy ? 0 : 1)
-            gtk_widget_set_visible(lightRow, usingOmarchy ? 0 : 1)
-            gtk_widget_set_visible(darkRow, (!usingOmarchy && prefs.followSystemAppearance) ? 1 : 0)
-            adw_preferences_row_set_title(engram_as_adw_preferences_row(lightRow), prefs.followSystemAppearance ? "Light Theme" : "Theme")
+            if prefs.followSystemTheme && hasExternalEngine {
+                gtk_widget_set_visible(lightRow, 0)
+                gtk_widget_set_visible(darkRow, 0)
+            } else if prefs.followSystemTheme {
+                adw_preferences_row_set_title(engram_as_adw_preferences_row(lightRow), "Light Theme")
+                gtk_widget_set_visible(lightRow, 1)
+                gtk_widget_set_visible(darkRow, 1)
+            } else {
+                adw_preferences_row_set_title(engram_as_adw_preferences_row(lightRow), "Theme")
+                gtk_widget_set_visible(lightRow, 1)
+                gtk_widget_set_visible(darkRow, 0)
+            }
         }
         updateThemeRowVisibility()
 
-        connectNotify(omarchyRow, property: "active") {
-            prefs.followOmarchyTheme = adw_switch_row_get_active(engram_as_adw_switch_row(omarchyRow)) != 0
-            updateThemeRowVisibility()
-            onUpdatePreferences(prefs)
-        }
         connectNotify(followRow, property: "active") {
-            prefs.followSystemAppearance = adw_switch_row_get_active(engram_as_adw_switch_row(followRow)) != 0
+            prefs.followSystemTheme = adw_switch_row_get_active(engram_as_adw_switch_row(followRow)) != 0
             updateThemeRowVisibility()
             onUpdatePreferences(prefs)
         }
@@ -108,7 +103,6 @@ enum EngramDialogs {
             }
         }
 
-        adw_preferences_group_add(engram_as_adw_preferences_group(themeGroup), omarchyRow)
         adw_preferences_group_add(engram_as_adw_preferences_group(themeGroup), followRow)
         adw_preferences_group_add(engram_as_adw_preferences_group(themeGroup), lightRow)
         adw_preferences_group_add(engram_as_adw_preferences_group(themeGroup), darkRow)
