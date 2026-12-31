@@ -36,9 +36,17 @@ enum ThemeCSS {
         return (r, g, b, 1.0)
     }
 
-    static func generate(theme: EngramTheme, typography: TypographySettings) -> String {
+    static func generate(theme: EngramTheme, typography: TypographySettings, textScale: Double = 1.0) -> String {
         let p = theme.palette
         let bodyFont = typography.bodyFontName.replacingOccurrences(of: "\"", with: "")
+        let scale = min(max(textScale, 0.65), 2.5)
+
+        func fs(_ basePx: Double) -> String {
+            String(format: "%.2fpx", basePx * scale)
+        }
+        func sz(_ basePx: Double) -> String {
+            "\(Int((basePx * scale).rounded()))px"
+        }
 
         let sidebarHover = cssAlpha(p.sidebarText, alpha: 0.055)
         let cardSelectedBg = cssAlpha(p.accent, alpha: theme.isDark ? 0.16 : 0.10)
@@ -81,7 +89,7 @@ enum ThemeCSS {
             border-radius: 7px;
             padding: 4px 10px;
             margin: 1px 0;
-            min-height: 28px;
+            min-height: \(sz(28));
             color: \(cssColor(p.sidebarText));
             background-color: transparent;
             transition: background-color 110ms ease;
@@ -110,12 +118,12 @@ enum ThemeCSS {
         }
         .engram-sidebar-label {
             color: \(cssAlpha(p.sidebarText, alpha: 0.90));
-            font-size: 13px;
+            font-size: \(fs(13));
             font-weight: 450;
         }
         .engram-sidebar-sublabel {
             color: \(cssAlpha(p.sidebarText, alpha: 0.86));
-            font-size: 12.5px;
+            font-size: \(fs(12.5));
             font-weight: 450;
         }
         .engram-sidebar list row:selected .engram-sidebar-label,
@@ -126,7 +134,7 @@ enum ThemeCSS {
         /* Hover-only / Selected-only counts matching Apple Engram */
         .engram-sidebar-count {
             color: \(cssColor(p.sidebarDim));
-            font-size: 11px;
+            font-size: \(fs(11));
             font-weight: 500;
             opacity: 0;
             transition: opacity 120ms ease;
@@ -138,7 +146,7 @@ enum ThemeCSS {
         .engram-sidebar-tag-hash {
             color: \(cssColor(p.sidebarDim));
             font-weight: 600;
-            font-size: 12.5px;
+            font-size: \(fs(12.5));
         }
         .engram-sidebar list row:selected .engram-sidebar-tag-hash {
             color: \(cssColor(p.sidebarAccent));
@@ -172,7 +180,7 @@ enum ThemeCSS {
         }
         .engram-sidebar-sync-lbl {
             color: \(cssAlpha(p.sidebarDim, alpha: 0.72));
-            font-size: 11px;
+            font-size: \(fs(11));
         }
 
         /* ===== MIDDLE NOTE LIST (Apple-matched) ===== */
@@ -183,7 +191,7 @@ enum ThemeCSS {
         .engram-notelist-header {
             background-color: \(cssColor(p.listBg));
             color: \(cssColor(p.heading));
-            min-height: 42px;
+            min-height: \(sz(42));
             padding: 6px 10px 4px 10px;
         }
         menubutton.engram-section-menu > button {
@@ -192,7 +200,7 @@ enum ThemeCSS {
             box-shadow: none;
             border-radius: 6px;
             padding: 4px 7px;
-            min-height: 28px;
+            min-height: \(sz(28));
         }
         menubutton.engram-section-menu > button:hover {
             background-color: \(toolbarHover);
@@ -200,7 +208,7 @@ enum ThemeCSS {
         .engram-section-title {
             color: \(cssColor(p.heading));
             font-weight: 650;
-            font-size: 14px;
+            font-size: \(fs(14));
         }
         .engram-section-chevron {
             color: \(cssAlpha(p.dimText, alpha: 0.75));
@@ -242,9 +250,9 @@ enum ThemeCSS {
             color: \(cssColor(p.text));
             border: 1px solid \(searchBorder);
             border-radius: 8px;
-            min-height: 30px;
+            min-height: \(sz(30));
             padding: 0 8px;
-            font-size: 12.5px;
+            font-size: \(fs(12.5));
             box-shadow: none;
         }
         .engram-search-entry:focus-within {
@@ -261,8 +269,8 @@ enum ThemeCSS {
             border: none;
             border-radius: 6px;
             padding: 2px 8px;
-            min-height: 22px;
-            font-size: 11px;
+            min-height: \(sz(22));
+            font-size: \(fs(11));
             font-weight: 550;
         }
         button.engram-op-chip:hover {
@@ -312,15 +320,15 @@ enum ThemeCSS {
         .engram-card-title {
             color: \(cssColor(p.heading));
             font-weight: 600;
-            font-size: 13.5px;
+            font-size: \(fs(13.5));
         }
         .engram-card-snippet {
             color: \(cssColor(p.dimText));
-            font-size: 12.5px;
+            font-size: \(fs(12.5));
         }
         .engram-card-date {
             color: \(cssAlpha(p.dimText, alpha: 0.78));
-            font-size: 11px;
+            font-size: \(fs(11));
         }
         .engram-card-pin {
             color: \(cssColor(p.accent));
@@ -330,12 +338,12 @@ enum ThemeCSS {
         }
         .engram-card-todo {
             color: \(cssColor(p.accent));
-            font-size: 11px;
+            font-size: \(fs(11));
             font-weight: 600;
         }
         .engram-card-tag {
             color: \(cssAlpha(p.dimText, alpha: 0.80));
-            font-size: 10.5px;
+            font-size: \(fs(10.5));
         }
 
         /* ===== RIGHT EDITOR PANE (Seamless, Borderless, Distraction-Free) ===== */
@@ -346,21 +354,21 @@ enum ThemeCSS {
         .engram-editor-header {
             background-color: \(cssColor(p.editorBg));
             color: \(cssColor(p.dimText));
-            min-height: 42px;
+            min-height: \(sz(42));
             padding: 6px 12px 2px 12px;
         }
         .engram-format-aa {
             font-weight: 600;
-            font-size: 13.5px;
+            font-size: \(fs(13.5));
             color: \(cssColor(p.dimText));
         }
         .engram-fmt-grid-btn {
             border-radius: 6px;
-            min-height: 28px;
-            min-width: 34px;
+            min-height: \(sz(28));
+            min-width: \(sz(34));
             padding: 3px 8px;
             font-weight: 600;
-            font-size: 12.5px;
+            font-size: \(fs(12.5));
         }
         .engram-hl-dot {
             min-width: 22px;
@@ -381,7 +389,7 @@ enum ThemeCSS {
         }
         .engram-empty-title {
             color: \(cssColor(p.heading));
-            font-size: 17px;
+            font-size: \(fs(17));
             font-weight: 600;
         }
         .engram-accent-btn {
@@ -395,12 +403,12 @@ enum ThemeCSS {
             padding: 12px;
         }
         .engram-info-stat-val {
-            font-size: 16px;
+            font-size: \(fs(16));
             font-weight: 700;
             color: \(cssColor(p.heading));
         }
         .engram-info-stat-lbl {
-            font-size: 11px;
+            font-size: \(fs(11));
             color: \(cssColor(p.dimText));
         }
         .engram-quickopen-list row {

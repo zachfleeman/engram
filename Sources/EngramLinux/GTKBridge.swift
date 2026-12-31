@@ -132,6 +132,18 @@ func connectNotify(_ instance: OpaquePointer?, property: String, _ handler: @esc
 }
 
 @discardableResult
+func connectSettingsChanged(_ settings: UnsafeMutablePointer<GSettings>?, key: String, _ handler: @escaping () -> Void) -> gulong {
+    guard let settings else { return 0 }
+    let box = VoidBox(handler)
+    let ptr = Unmanaged.passRetained(box as AnyObject).toOpaque()
+    return engram_connect_settings_changed(settings, "changed::\(key)", { raw in
+        guard let raw else { return }
+        let b = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as! VoidBox
+        b.handler()
+    }, ptr, releaseAnyBox)
+}
+
+@discardableResult
 func connectAction(_ action: OpaquePointer?, _ handler: @escaping () -> Void) -> gulong {
     let box = VoidBox(handler)
     let ptr = Unmanaged.passRetained(box as AnyObject).toOpaque()

@@ -537,4 +537,34 @@ struct CrossPlatformSyncTests {
         #expect(CloudKitWebSyncAdapter.extractWebAuthToken(from: URL(string: "https://evil.example/?ckWebAuthToken=stolen")!) == nil)
         #expect(CloudKitWebSyncAdapter.extractWebAuthToken(from: URL(string: "https://engram.local/cloudkit-auth?ckWebAuthToken=ok123")!) == "ok123")
     }
+
+    @Test func adaptiveSyncPollPolicyScalesCadenceByFocusIdleAndErrors() {
+        let policy = AdaptiveSyncPollPolicy()
+
+        // iCloud focused: 5s active -> 15s warm idle -> 45s deep idle
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 0) == 5_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 59, consecutiveErrors: 0) == 5_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 60, consecutiveErrors: 0) == 15_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 299, consecutiveErrors: 0) == 15_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 300, consecutiveErrors: 0) == 45_000)
+
+        // iCloud unfocused: 15s recently unfocused -> 45s background warm -> 120s deep background
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: false, secondsSinceActivity: 30, consecutiveErrors: 0) == 15_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: false, secondsSinceActivity: 120, consecutiveErrors: 0) == 45_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: false, secondsSinceActivity: 600, consecutiveErrors: 0) == 120_000)
+
+        // Error exponential backoff caps at 120s
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 1) == 15_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 2) == 30_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 3) == 60_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 4) == 120_000)
+        #expect(policy.nextIntervalMs(mode: .icloud, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 9) == 120_000)
+
+        // Non-iCloud modes relax gracefully when idle/backgrounded
+        #expect(policy.nextIntervalMs(mode: .webdav, isFocused: true, secondsSinceActivity: 10, consecutiveErrors: 0) == 15_000)
+        #expect(policy.nextIntervalMs(mode: .webdav, isFocused: true, secondsSinceActivity: 400, consecutiveErrors: 0) == 45_000)
+        #expect(policy.nextIntervalMs(mode: .folderSync, isFocused: false, secondsSinceActivity: 60, consecutiveErrors: 0) == 60_000)
+        #expect(policy.nextIntervalMs(mode: .folderSync, isFocused: false, secondsSinceActivity: 700, consecutiveErrors: 0) == 120_000)
+        #expect(policy.nextIntervalMs(mode: .none, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 0) == 60_000)
+    }
 }

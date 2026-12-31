@@ -544,4 +544,56 @@ static inline guint engram_gdk_keyval_up(void) { return GDK_KEY_Up; }
 static inline guint engram_gdk_keyval_down(void) { return GDK_KEY_Down; }
 static inline guint engram_gdk_keyval_escape(void) { return GDK_KEY_Escape; }
 
+// MARK: - Desktop Text Scaling Helpers (Omarchy / GNOME text-scaling-factor + gtk-xft-dpi)
+
+static inline GSettings *engram_desktop_interface_settings_new(void) {
+    GSettingsSchemaSource *source = g_settings_schema_source_get_default();
+    if (!source) return NULL;
+    GSettingsSchema *schema = g_settings_schema_source_lookup(source, "org.gnome.desktop.interface", TRUE);
+    if (!schema) return NULL;
+    gboolean has_key = g_settings_schema_has_key(schema, "text-scaling-factor");
+    g_settings_schema_unref(schema);
+    if (!has_key) return NULL;
+    return g_settings_new("org.gnome.desktop.interface");
+}
+
+static inline gdouble engram_desktop_text_scale_factor(GSettings *interface_settings) {
+    if (interface_settings) {
+        gdouble factor = g_settings_get_double(interface_settings, "text-scaling-factor");
+        if (factor >= 0.5 && factor <= 3.0) {
+            return factor;
+        }
+    }
+    GtkSettings *gtk_settings = gtk_settings_get_default();
+    if (gtk_settings) {
+        gint xft_dpi = -1;
+        g_object_get(gtk_settings, "gtk-xft-dpi", &xft_dpi, NULL);
+        if (xft_dpi > 0) {
+            gdouble factor = (gdouble)xft_dpi / (96.0 * 1024.0);
+            if (factor >= 0.5 && factor <= 3.0) {
+                return factor;
+            }
+        }
+    }
+    return 1.0;
+}
+
+static inline void engram_trampoline_settings_changed(GSettings *settings, const gchar *key, gpointer user_data) {
+    (void)settings;
+    (void)key;
+    EngramSignalBridge *b = (EngramSignalBridge *)user_data;
+    if (b && b->fn.void_cb) {
+        b->fn.void_cb(b->ctx);
+    }
+}
+
+static inline gulong engram_connect_settings_changed(GSettings *settings, const char *detail_signal, EngramVoidCallback cb, void *ctx, GDestroyNotify destroy) {
+    if (!settings) return 0;
+    EngramSignalBridge *b = g_new0(EngramSignalBridge, 1);
+    b->ctx = ctx;
+    b->destroy = destroy;
+    b->fn.void_cb = cb;
+    return g_signal_connect_data(settings, detail_signal, G_CALLBACK(engram_trampoline_settings_changed), b, engram_bridge_free, 0);
+}
+
 #endif

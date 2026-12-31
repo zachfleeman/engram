@@ -434,9 +434,13 @@ final class MarkdownEditorView {
         gtk_widget_set_sensitive(forwardButton, canGoForward ? 1 : 0)
     }
 
-    func applyTheme(_ newTheme: EngramTheme, typography newTypo: TypographySettings) {
+    private var textScale: Double = 1.0
+
+    func applyTheme(_ newTheme: EngramTheme, typography newTypo: TypographySettings, textScale newTextScale: Double = 1.0) {
         theme = newTheme
         typography = newTypo
+        textScale = min(max(newTextScale, 0.65), 2.5)
+        engram_webkit_set_zoom_level(webView, textScale)
         let bg = ThemeCSS.rgbaComponents(newTheme.palette.editorBg)
         engram_webkit_set_bg_rgba(webView, bg.r, bg.g, bg.b, bg.a)
         if webReady {
@@ -547,6 +551,7 @@ final class MarkdownEditorView {
     // MARK: - JS Dispatch Helpers
 
     private func pushThemeAndSettingsToWeb() {
+        engram_webkit_set_zoom_level(webView, textScale)
         let p = theme.palette
         let bodyFont = "\"\(typography.bodyFontName)\", \"Adwaita Sans\", \"Inter\", \"Noto Sans\", system-ui, sans-serif"
         let headingFont = "\"\(typography.headingFontName)\", \"Adwaita Sans\", \"Inter\", \"Noto Sans\", system-ui, sans-serif"

@@ -266,4 +266,9 @@ static inline void engram_webkit_eval_js(GtkWidget *wv, const char *script) {
     webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(wv), script, -1, NULL, NULL, NULL, NULL, NULL);
 }
 
+static inline void engram_webkit_set_zoom_level(GtkWidget *wv, gdouble zoom_level) {
+    if (!wv) return;
+    webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(wv), zoom_level);
+}
+
 #endif

@@ -44,6 +44,9 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private var rateLimitUntil: Date = .distantPast
     private var cachedCloudKitAdapter: CloudKitWebSyncAdapter? = nil
     private var cachedCloudKitConfig: CloudKitWebConfig? = nil
+    private let syncPollPolicy = AdaptiveSyncPollPolicy()
+    private var lastSyncActivityDate: Date = Date()
+    private var pendingSyncAfterCurrent: Bool = false
     private var syncPollTimerID: guint = 0
     private var debouncedSyncTimerID: guint = 0
     private var lastInteractionDate: Date = Date()
@@ -52,6 +55,8 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private var navIndex: Int = -1
     private var isNavigatingHistory = false
     private var systemThemeSnapshot: SystemThemeProvider.Snapshot? = SystemThemeProvider.loadActive()
+    private var desktopInterfaceSettings: UnsafeMutablePointer<GSettings>? = nil
+    private var appliedTextScale: Double = 1.0
     private var systemThemePollTimerID: guint = 0
 
     func run() {
@@ -133,10 +138,21 @@ final class EngramLinuxApplication: @unchecked Sendable {
         adw_toast_overlay_set_child(engram_as_adw_toast_overlay(toastOverlay), outerPaned)
         adw_application_window_set_content(engram_as_adw_application_window(window), toastOverlay)
 
-        // Follow system dark/light changes live
+        // Follow system dark/light and Omarchy/GNOME desktop text scaling live
         let styleMgr = adw_style_manager_get_default()!
         connectNotify(styleMgr, property: "dark") { [weak self] in
             self?.applyThemeAndAppearance()
+        }
+        desktopInterfaceSettings = engram_desktop_interface_settings_new()
+        if let gSettings = desktopInterfaceSettings {
+            connectSettingsChanged(gSettings, key: "text-scaling-factor") { [weak self] in
+                self?.applyThemeAndAppearance()
+            }
+        }
+        if let gtkSettings = gtk_settings_get_default() {
+            connectNotify(gtkSettings, property: "gtk-xft-dpi") { [weak self] in
+                self?.applyThemeAndAppearance()
+            }
         }
 
         // Persist window/pane geometry on close; MUST return FALSE so GTK4/Wayland/Hyprland closes the window
@@ -153,11 +169,13 @@ final class EngramLinuxApplication: @unchecked Sendable {
             if gtk_window_is_active(engram_as_window(self.window)) != 0 {
                 // Enforce auto-lock BEFORE updating lastInteractionDate so waking from sleep/idle seals notes immediately
                 self.enforceAutoLockIfExpired()
-                self.lastInteractionDate = Date()
+                let now = Date()
+                self.lastInteractionDate = now
+                self.lastSyncActivityDate = now
                 if self.preferences.isActiveSyncConfigured,
                    !self.isSyncRunning,
-                   Date() >= self.rateLimitUntil,
-                   Date().timeIntervalSince(self.lastSyncDate) >= 2 {
+                   now >= self.rateLimitUntil,
+                   now.timeIntervalSince(self.lastSyncDate) >= 2 {
                     self.runSyncNow(showToast: false)
                 }
             }
@@ -201,31 +219,43 @@ final class EngramLinuxApplication: @unchecked Sendable {
             guard let self else { return }
             self.systemThemePollTimerID = 0
             let fp = SystemThemeProvider.currentFingerprint()
-            if fp != self.systemThemeSnapshot?.fingerprint {
+            let scale = self.currentDesktopTextScale()
+            let themeChanged = fp != self.systemThemeSnapshot?.fingerprint
+            let scaleChanged = abs(scale - self.appliedTextScale) > 0.005
+            if themeChanged {
                 self.systemThemeSnapshot = SystemThemeProvider.loadActive()
-                if self.preferences.followSystemTheme {
-                    self.applyThemeAndAppearance()
-                }
+            }
+            if (themeChanged && self.preferences.followSystemTheme) || scaleChanged {
+                self.applyThemeAndAppearance()
             }
             self.scheduleNextSystemThemeCheck()
         }
     }
 
+    private func currentDesktopTextScale() -> Double {
+        let raw = engram_desktop_text_scale_factor(desktopInterfaceSettings)
+        return min(max(raw, 0.65), 2.5)
+    }
+
+    private func syncTransportKind(for mode: LinuxSyncMode) -> AdaptiveSyncTransportKind {
+        switch mode {
+        case .icloud: return .icloud
+        case .webdav: return .webdav
+        case .linkedFolder: return .linkedFolder
+        case .folderSync: return .folderSync
+        case .none: return .none
+        }
+    }
+
     private func nextSyncPollIntervalMs() -> UInt32 {
         let isFocused = (window != nil) && (gtk_window_is_active(engram_as_window(window)) != 0)
-        if consecutiveSyncErrors > 0 {
-            let backoffSec = min(120, 15 * (1 << min(consecutiveSyncErrors - 1, 3)))
-            return UInt32(backoffSec * 1000)
-        }
-        switch preferences.syncMode {
-        case .icloud:
-            // Fast adaptive incremental delta polling: ~150B HTTP/2 keep-alive check every 3.5s while focused
-            return isFocused ? 3_500 : 15_000
-        case .webdav, .linkedFolder, .folderSync:
-            return isFocused ? 15_000 : 60_000
-        case .none:
-            return 60_000
-        }
+        let secondsSinceActivity = Date().timeIntervalSince(lastSyncActivityDate)
+        return syncPollPolicy.nextIntervalMs(
+            mode: syncTransportKind(for: preferences.syncMode),
+            isFocused: isFocused,
+            secondsSinceActivity: secondsSinceActivity,
+            consecutiveErrors: consecutiveSyncErrors
+        )
     }
 
     private func rescheduleBackgroundSync() {
@@ -269,7 +299,9 @@ final class EngramLinuxApplication: @unchecked Sendable {
     }
 
     private func scheduleDebouncedSync() {
-        lastInteractionDate = Date()
+        let now = Date()
+        lastInteractionDate = now
+        lastSyncActivityDate = now
         guard preferences.isActiveSyncConfigured else { return }
         if debouncedSyncTimerID != 0 {
             g_source_remove(debouncedSyncTimerID)
@@ -280,7 +312,10 @@ final class EngramLinuxApplication: @unchecked Sendable {
         debouncedSyncTimerID = scheduleGTKTimeout(ms: delayMs) { [weak self] in
             guard let self else { return }
             self.debouncedSyncTimerID = 0
-            if self.preferences.isActiveSyncConfigured && !self.isSyncRunning && Date() >= self.rateLimitUntil {
+            guard self.preferences.isActiveSyncConfigured && Date() >= self.rateLimitUntil else { return }
+            if self.isSyncRunning {
+                self.pendingSyncAfterCurrent = true
+            } else {
                 self.runSyncNow(showToast: false)
             }
         }
@@ -289,15 +324,17 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private func applyThemeAndAppearance() {
         let styleMgr = adw_style_manager_get_default()!
         let theme = activeTheme()
+        let textScale = currentDesktopTextScale()
+        appliedTextScale = textScale
         if preferences.followSystemTheme && systemThemeSnapshot == nil {
             adw_style_manager_set_color_scheme(styleMgr, ADW_COLOR_SCHEME_DEFAULT)
         } else {
             adw_style_manager_set_color_scheme(styleMgr, theme.isDark ? ADW_COLOR_SCHEME_FORCE_DARK : ADW_COLOR_SCHEME_FORCE_LIGHT)
         }
 
-        let css = ThemeCSS.generate(theme: theme, typography: preferences.typography)
+        let css = ThemeCSS.generate(theme: theme, typography: preferences.typography, textScale: textScale)
         engram_css_load_string(cssProvider, css)
-        editor.applyTheme(theme, typography: preferences.typography)
+        editor.applyTheme(theme, typography: preferences.typography, textScale: textScale)
     }
 
     private func applyLayoutMode(_ mode: EditorLayoutMode) {
@@ -331,6 +368,10 @@ final class EngramLinuxApplication: @unchecked Sendable {
         if debouncedSyncTimerID != 0 { g_source_remove(debouncedSyncTimerID); debouncedSyncTimerID = 0 }
         if autoLockTimerID != 0 { g_source_remove(autoLockTimerID); autoLockTimerID = 0 }
         if systemThemePollTimerID != 0 { g_source_remove(systemThemePollTimerID); systemThemePollTimerID = 0 }
+        if let gSettings = desktopInterfaceSettings {
+            g_object_unref(gSettings)
+            desktopInterfaceSettings = nil
+        }
     }
 
     private func persistGeometry() {
@@ -1632,6 +1673,9 @@ final class EngramLinuxApplication: @unchecked Sendable {
                         self.lastSyncSummary = finalSummary
                     }
                     if finalHadChanges {
+                        // Remote edits arrived: keep polling snappy while cross-device activity is ongoing
+                        self.lastSyncActivityDate = Date()
+                        self.rescheduleBackgroundSync()
                         let activeID = self.activeNote?.id
                         self.refreshLibrary(selectNoteID: activeID)
                         // Reload the currently open note immediately if a remote edit updated it
@@ -1641,6 +1685,12 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     }
                     if shouldToast && !finalSummary.isEmpty {
                         self.showToast("Sync complete: \(finalSummary)")
+                    }
+                }
+                if self.pendingSyncAfterCurrent {
+                    self.pendingSyncAfterCurrent = false
+                    if !clearToken && self.preferences.isActiveSyncConfigured && Date() >= self.rateLimitUntil {
+                        self.runSyncNow(showToast: false)
                     }
                 }
             }
