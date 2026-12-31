@@ -8,6 +8,11 @@ final class VoidBox {
     init(_ handler: @escaping () -> Void) { self.handler = handler }
 }
 
+final class BoolBox {
+    let handler: () -> Bool
+    init(_ handler: @escaping () -> Bool) { self.handler = handler }
+}
+
 final class PtrBox {
     let handler: (UnsafeMutableRawPointer?) -> Void
     init(_ handler: @escaping (UnsafeMutableRawPointer?) -> Void) { self.handler = handler }
@@ -86,6 +91,17 @@ func connectVoid(_ instance: UnsafeMutableRawPointer?, signal: String, _ handler
 @discardableResult
 func connectVoid(_ instance: OpaquePointer?, signal: String, _ handler: @escaping () -> Void) -> gulong {
     connectVoid(rawPtr(instance), signal: signal, handler)
+}
+
+@discardableResult
+func connectBool(_ instance: UnsafeMutableRawPointer?, signal: String, _ handler: @escaping () -> Bool) -> gulong {
+    let box = BoolBox(handler)
+    let ptr = Unmanaged.passRetained(box as AnyObject).toOpaque()
+    return engram_connect_bool(instance, signal, { raw in
+        guard let raw else { return 0 }
+        let b = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as! BoolBox
+        return b.handler() ? 1 : 0
+    }, ptr, releaseAnyBox)
 }
 
 @discardableResult

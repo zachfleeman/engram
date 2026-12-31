@@ -63,6 +63,7 @@ static inline AdwEntryRow *engram_as_adw_entry_row(void *p) { return ADW_ENTRY_R
 // MARK: - Signal Connection Helpers (with GClosureNotify cleanup)
 
 typedef void (*EngramVoidCallback)(void *user_data);
+typedef gboolean (*EngramBoolCallback)(void *user_data);
 typedef void (*EngramPtrCallback)(void *arg1, void *user_data);
 typedef void (*EngramMarkSetCallback)(GtkTextBuffer *buf, const GtkTextIter *location, GtkTextMark *mark, void *user_data);
 typedef gboolean (*EngramKeyPressedCallback)(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, void *user_data);
@@ -75,6 +76,7 @@ typedef struct {
     GDestroyNotify destroy;
     union {
         EngramVoidCallback void_cb;
+        EngramBoolCallback bool_cb;
         EngramPtrCallback ptr_cb;
         EngramMarkSetCallback mark_cb;
         EngramKeyPressedCallback key_cb;
@@ -105,6 +107,15 @@ static inline void engram_trampoline_void(gpointer instance, gpointer user_data)
     if (b && b->fn.void_cb) {
         b->fn.void_cb(b->ctx);
     }
+}
+
+static inline gboolean engram_trampoline_bool(gpointer instance, gpointer user_data) {
+    (void)instance;
+    EngramSignalBridge *b = (EngramSignalBridge *)user_data;
+    if (b && b->fn.bool_cb) {
+        return b->fn.bool_cb(b->ctx);
+    }
+    return FALSE;
 }
 
 static inline void engram_trampoline_ptr(gpointer instance, gpointer arg1, gpointer user_data) {
@@ -169,6 +180,14 @@ static inline gulong engram_connect_void(void *instance, const char *signal, Eng
     b->destroy = destroy;
     b->fn.void_cb = cb;
     return g_signal_connect_data(instance, signal, G_CALLBACK(engram_trampoline_void), b, engram_bridge_free, 0);
+}
+
+static inline gulong engram_connect_bool(void *instance, const char *signal, EngramBoolCallback cb, void *ctx, GDestroyNotify destroy) {
+    EngramSignalBridge *b = g_new0(EngramSignalBridge, 1);
+    b->ctx = ctx;
+    b->destroy = destroy;
+    b->fn.bool_cb = cb;
+    return g_signal_connect_data(instance, signal, G_CALLBACK(engram_trampoline_bool), b, engram_bridge_free, 0);
 }
 
 static inline gulong engram_connect_ptr(void *instance, const char *signal, EngramPtrCallback cb, void *ctx, GDestroyNotify destroy) {

@@ -139,10 +139,12 @@ final class EngramLinuxApplication: @unchecked Sendable {
             self?.applyThemeAndAppearance()
         }
 
-        // Persist window/pane geometry on close
-        connectVoid(window, signal: "close-request") { [weak self] in
+        // Persist window/pane geometry on close; MUST return FALSE so GTK4/Wayland/Hyprland closes the window
+        connectBool(window, signal: "close-request") { [weak self] in
             self?.editor.flushPendingSave()
             self?.persistGeometry()
+            self?.cancelTimers()
+            return false
         }
 
         // Pull latest changes immediately when returning focus to the window (matching macOS/iOS)
@@ -322,6 +324,13 @@ final class EngramLinuxApplication: @unchecked Sendable {
         case .editorOnly: next = .allPanes
         }
         applyLayoutMode(next)
+    }
+
+    private func cancelTimers() {
+        if syncPollTimerID != 0 { g_source_remove(syncPollTimerID); syncPollTimerID = 0 }
+        if debouncedSyncTimerID != 0 { g_source_remove(debouncedSyncTimerID); debouncedSyncTimerID = 0 }
+        if autoLockTimerID != 0 { g_source_remove(autoLockTimerID); autoLockTimerID = 0 }
+        if systemThemePollTimerID != 0 { g_source_remove(systemThemePollTimerID); systemThemePollTimerID = 0 }
     }
 
     private func persistGeometry() {
