@@ -25,8 +25,8 @@ enum EngramDialogs {
         var prefs = preferences
         let dialog = adw_preferences_dialog_new()!
         adw_dialog_set_title(dialog, "Preferences")
-        adw_dialog_set_content_width(dialog, 620)
-        adw_dialog_set_content_height(dialog, 580)
+        adw_dialog_set_content_width(dialog, 720)
+        adw_dialog_set_content_height(dialog, 600)
 
         let allThemes = EngramTheme.builtIn
         let lightThemes = allThemes
@@ -285,7 +285,7 @@ enum EngramDialogs {
 
         // ===== PAGE 4: VAULT & BACKUP =====
         let vaultPage = adw_preferences_page_new()!
-        adw_preferences_page_set_title(engram_as_adw_preferences_page(vaultPage), "Vault & Backup")
+        adw_preferences_page_set_title(engram_as_adw_preferences_page(vaultPage), "Vault")
         adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(vaultPage), "changes-prevent-symbolic")
 
         let pwGroup = adw_preferences_group_new()!
