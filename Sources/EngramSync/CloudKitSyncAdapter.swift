@@ -349,8 +349,10 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
                 .saveZone(CKRecordZone(zoneID: Self.zoneID))
             ])
 
-            if savedState == nil {
+            let crossPlatformBackfillFlag = engine.dataDirectory.appendingPathComponent("cloudkit_crossplatform_v1.flag")
+            if savedState == nil || !FileManager.default.fileExists(atPath: crossPlatformBackfillFlag.path) {
                 await enqueueAllLocalRecords(into: syncEngine)
+                try? Data("1".utf8).write(to: crossPlatformBackfillFlag, options: [.atomic])
             }
 
             startNetworkRecoveryMonitor()
@@ -396,6 +398,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
         if let keys = try? await engine.reader.listVaultKeys() {
             for key in keys {
                 pendingChanges.append(.saveRecord(Self.vaultKeyRecordID(keyID: key.keyID)))
+                pendingChanges.append(.saveRecord(Self.attachmentRecordID(blobHash: "vaultkey-\(key.keyID.lowercased())")))
             }
         }
 

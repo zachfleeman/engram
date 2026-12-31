@@ -29,7 +29,7 @@ private final class MockCloudKitWebServer: CloudKitWebHTTPClient, @unchecked Sen
         guard let url = request.url else { return (Data(), 400) }
         let path = url.path
 
-        if requireSignIn && !(url.query?.contains("ckWebAuthToken=valid-session") ?? false) {
+        if requireSignIn && !(url.query?.contains("ckWebAuthToken=valid%2Bsession%2Fabc%3D%3D") ?? false) {
             let payload: [String: Any] = [
                 "serverErrorCode": "AUTHENTICATION_REQUIRED",
                 "redirectURL": "https://idmsa.apple.com/IDMSWebAuth/signin?appIdKey=test"
@@ -61,6 +61,9 @@ private final class MockCloudKitWebServer: CloudKitWebHTTPClient, @unchecked Sen
         }
 
         if path.hasSuffix("/users/caller") {
+            guard path.contains("/public/users/caller") else {
+                return (Data("{\"serverErrorCode\":\"BAD_REQUEST\"}".utf8), 400)
+            }
             let payload: [String: Any] = ["userRecordName": "_user123"]
             return (try JSONSerialization.data(withJSONObject: payload), 200)
         }
@@ -222,9 +225,9 @@ struct CrossPlatformSyncTests {
             Issue.record("Expected signInRequired when unauthenticated")
         }
 
-        let callback = URL(string: "https://engram.local/auth?ckWebAuthToken=valid-session&foo=bar")!
+        let callback = URL(string: "https://engram.local/cloudkit-auth?ckWebAuthToken=valid%2Bsession%2Fabc%3D%3D&foo=bar")!
         let extracted = CloudKitWebSyncAdapter.extractWebAuthToken(from: callback)
-        #expect(extracted == "valid-session")
+        #expect(extracted == "valid+session/abc==")
 
         await adapter.updateConfig(CloudKitWebConfig(apiToken: "test-api-token", webAuthToken: extracted))
         let authed = try await adapter.checkAuthentication()

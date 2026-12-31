@@ -144,7 +144,7 @@ public actor CloudKitWebSyncAdapter {
         guard !config.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CloudKitWebError.missingAPIToken
         }
-        let url = try endpointURL("users/caller")
+        let url = try endpointURL("users/caller", database: "public")
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         let (data, status) = try await http.send(req)
@@ -582,10 +582,11 @@ public actor CloudKitWebSyncAdapter {
             recordObj["recordChangeTag"] = changeTag
         }
 
+        let initialOp = (changeTag == nil) ? "create" : "update"
         let body: [String: Any] = [
             "zoneID": ["zoneName": Self.zoneName],
             "operations": [[
-                "operationType": changeTag == nil ? "forceUpdate" : "update",
+                "operationType": initialOp,
                 "record": recordObj,
             ]]
         ]
@@ -593,12 +594,19 @@ public actor CloudKitWebSyncAdapter {
         let resp = try await postJSON("records/modify", body: body)
         if let records = resp["records"] as? [[String: Any]], let first = records.first {
             if let serverErr = first["serverErrorCode"] as? String {
-                if serverErr == "CONFLICT" {
-                    // Retry with forceUpdate on latest server tag so edits never drop silently
+                if serverErr == "CONFLICT" || serverErr == "RECORD_EXISTS" {
                     recordObj.removeValue(forKey: "recordChangeTag")
                     let retryBody: [String: Any] = [
                         "zoneID": ["zoneName": Self.zoneName],
                         "operations": [["operationType": "forceUpdate", "record": recordObj]]
+                    ]
+                    let retryResp = try await postJSON("records/modify", body: retryBody)
+                    return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
+                } else if serverErr == "NOT_FOUND" {
+                    recordObj.removeValue(forKey: "recordChangeTag")
+                    let retryBody: [String: Any] = [
+                        "zoneID": ["zoneName": Self.zoneName],
+                        "operations": [["operationType": "create", "record": recordObj]]
                     ]
                     let retryResp = try await postJSON("records/modify", body: retryBody)
                     return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
@@ -627,12 +635,7 @@ public actor CloudKitWebSyncAdapter {
             "fields": fields,
         ]
         if let changeTag { recordObj["recordChangeTag"] = changeTag }
-        let body: [String: Any] = [
-            "zoneID": ["zoneName": Self.zoneName],
-            "operations": [["operationType": "forceUpdate", "record": recordObj]]
-        ]
-        let resp = try await postJSON("records/modify", body: body)
-        return (resp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
+        return try await upsertRecord(recordObj, hasChangeTag: changeTag != nil)
     }
 
     private func pushAttachmentBlob(blobHash: String, data: Data, mimeType: String, encrypted: Bool) async throws -> String? {
@@ -648,12 +651,37 @@ public actor CloudKitWebSyncAdapter {
                 "asset": ["value": receipt],
             ]
         ]
+        return try await upsertRecord(recordObj, hasChangeTag: false)
+    }
+
+    private func upsertRecord(_ record: [String: Any], hasChangeTag: Bool) async throws -> String? {
+        var mutableRecord = record
+        let initialOp = hasChangeTag ? "update" : "create"
         let body: [String: Any] = [
             "zoneID": ["zoneName": Self.zoneName],
-            "operations": [["operationType": "forceUpdate", "record": recordObj]]
+            "operations": [["operationType": initialOp, "record": mutableRecord]]
         ]
         let resp = try await postJSON("records/modify", body: body)
-        return (resp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
+        guard let first = (resp["records"] as? [[String: Any]])?.first else { return nil }
+        if let serverErr = first["serverErrorCode"] as? String {
+            if serverErr == "CONFLICT" || serverErr == "RECORD_EXISTS" {
+                mutableRecord.removeValue(forKey: "recordChangeTag")
+                let retryResp = try await postJSON("records/modify", body: [
+                    "zoneID": ["zoneName": Self.zoneName],
+                    "operations": [["operationType": "forceUpdate", "record": mutableRecord]]
+                ])
+                return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
+            } else if serverErr == "NOT_FOUND" {
+                mutableRecord.removeValue(forKey: "recordChangeTag")
+                let retryResp = try await postJSON("records/modify", body: [
+                    "zoneID": ["zoneName": Self.zoneName],
+                    "operations": [["operationType": "create", "record": mutableRecord]]
+                ])
+                return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
+            }
+            throw CloudKitWebError.httpError(statusCode: 400, message: serverErr)
+        }
+        return first["recordChangeTag"] as? String
     }
 
     private func uploadAsset(recordType: String, fieldName: String, data: Data) async throws -> [String: Any] {
@@ -686,16 +714,22 @@ public actor CloudKitWebSyncAdapter {
 
     // MARK: - HTTP & Parsing Helpers
 
-    private func endpointURL(_ path: String) throws -> URL {
-        let base = "\(Self.baseHost)/database/1/\(config.containerIdentifier)/\(config.environment.rawValue)/private/\(path)"
+    private static let strictQueryAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
+    private func endpointURL(_ path: String, database: String = "private") throws -> URL {
+        let base = "\(Self.baseHost)/database/1/\(config.containerIdentifier)/\(config.environment.rawValue)/\(database)/\(path)"
         guard var comps = URLComponents(string: base) else {
             throw CloudKitWebError.invalidResponse("Malformed CloudKit endpoint URL.")
         }
-        var items = [URLQueryItem(name: "ckAPIToken", value: config.apiToken)]
+        // Apple CloudKit Web Services requires `+`, `/`, and `=` in `ckWebAuthToken` to be percent-encoded
+        // (Foundation's default `URLQueryItem` leaves `+` unencoded, which CloudKit decodes as space -> 421).
+        let encAPI = config.apiToken.addingPercentEncoding(withAllowedCharacters: Self.strictQueryAllowed) ?? config.apiToken
+        var queryParts = ["ckAPIToken=\(encAPI)"]
         if let webToken = config.webAuthToken, !webToken.isEmpty {
-            items.append(URLQueryItem(name: "ckWebAuthToken", value: webToken))
+            let encWeb = webToken.addingPercentEncoding(withAllowedCharacters: Self.strictQueryAllowed) ?? webToken
+            queryParts.append("ckWebAuthToken=\(encWeb)")
         }
-        comps.queryItems = items
+        comps.percentEncodedQuery = queryParts.joined(separator: "&")
         guard let url = comps.url else {
             throw CloudKitWebError.invalidResponse("Could not encode CloudKit URL.")
         }
