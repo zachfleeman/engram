@@ -266,6 +266,15 @@ static inline void engram_css_load_string(GtkCssProvider *provider, const char *
     gtk_css_provider_load_from_string(provider, css);
 }
 
+static inline void engram_icon_theme_add_search_path(const char *path) {
+    GdkDisplay *display = gdk_display_get_default();
+    if (!display) return;
+    GtkIconTheme *theme = gtk_icon_theme_get_for_display(display);
+    if (theme) {
+        gtk_icon_theme_add_search_path(theme, path);
+    }
+}
+
 static inline void engram_set_app_accels_1(GtkApplication *app, const char *action, const char *accel) {
     const char *accels[2] = { accel, NULL };
     gtk_application_set_accels_for_action(app, action, accels);

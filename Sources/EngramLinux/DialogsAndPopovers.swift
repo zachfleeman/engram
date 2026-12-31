@@ -36,7 +36,7 @@ enum EngramDialogs {
         // ===== PAGE 1: APPEARANCE =====
         let appearancePage = adw_preferences_page_new()!
         adw_preferences_page_set_title(engram_as_adw_preferences_page(appearancePage), "Appearance")
-        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(appearancePage), "applications-graphics-symbolic")
+        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(appearancePage), "engram-appearance-symbolic")
 
         let themeGroup = adw_preferences_group_new()!
         adw_preferences_group_set_title(engram_as_adw_preferences_group(themeGroup), "Theme")
@@ -135,7 +135,7 @@ enum EngramDialogs {
         // ===== PAGE 2: EDITOR =====
         let editorPage = adw_preferences_page_new()!
         adw_preferences_page_set_title(engram_as_adw_preferences_page(editorPage), "Editor")
-        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(editorPage), "document-edit-symbolic")
+        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(editorPage), "engram-notes-symbolic")
 
         let typoGroup = adw_preferences_group_new()!
         adw_preferences_group_set_title(engram_as_adw_preferences_group(typoGroup), "Typography & Markdown")
@@ -212,7 +212,7 @@ enum EngramDialogs {
         // ===== PAGE 3: SYNC & FOLDERS =====
         let syncPage = adw_preferences_page_new()!
         adw_preferences_page_set_title(engram_as_adw_preferences_page(syncPage), "Sync")
-        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(syncPage), "emblem-synchronizing-symbolic")
+        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(syncPage), "engram-sync-symbolic")
 
         let syncGroup = adw_preferences_group_new()!
         adw_preferences_group_set_title(engram_as_adw_preferences_group(syncGroup), "Folders & Cross-Device Sync")
@@ -303,7 +303,7 @@ enum EngramDialogs {
         // ===== PAGE 4: VAULT & BACKUP =====
         let vaultPage = adw_preferences_page_new()!
         adw_preferences_page_set_title(engram_as_adw_preferences_page(vaultPage), "Vault")
-        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(vaultPage), "changes-prevent-symbolic")
+        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(vaultPage), "engram-locked-symbolic")
 
         let pwGroup = adw_preferences_group_new()!
         adw_preferences_group_set_title(engram_as_adw_preferences_group(pwGroup), "Note Password")

@@ -52,20 +52,20 @@ final class MarkdownEditorView {
         headerBar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4)
         gtk_widget_add_css_class(headerBar, "engram-editor-header")
 
-        layoutButton = gtk_button_new_from_icon_name("sidebar-show-symbolic")
+        layoutButton = gtk_button_new_from_icon_name("engram-sidebar-symbolic")
         gtk_widget_add_css_class(layoutButton, "engram-toolbar-icon")
         gtk_widget_set_valign(layoutButton, GTK_ALIGN_CENTER)
         gtk_widget_set_tooltip_text(layoutButton, "Cycle Layout (Ctrl+1/2/3)")
         gtk_box_append(engram_as_box(headerBar), layoutButton)
 
-        backButton = gtk_button_new_from_icon_name("go-previous-symbolic")
+        backButton = gtk_button_new_from_icon_name("engram-back-symbolic")
         gtk_widget_add_css_class(backButton, "engram-toolbar-icon")
         gtk_widget_set_valign(backButton, GTK_ALIGN_CENTER)
         gtk_widget_set_sensitive(backButton, 0)
         gtk_widget_set_tooltip_text(backButton, "Back")
         gtk_box_append(engram_as_box(headerBar), backButton)
 
-        forwardButton = gtk_button_new_from_icon_name("go-next-symbolic")
+        forwardButton = gtk_button_new_from_icon_name("engram-forward-symbolic")
         gtk_widget_add_css_class(forwardButton, "engram-toolbar-icon")
         gtk_widget_set_valign(forwardButton, GTK_ALIGN_CENTER)
         gtk_widget_set_sensitive(forwardButton, 0)
@@ -86,7 +86,7 @@ final class MarkdownEditorView {
         gtk_widget_set_tooltip_text(formatMenuButton, "Format")
         gtk_box_append(engram_as_box(headerBar), formatMenuButton)
 
-        infoButton = gtk_button_new_from_icon_name("dialog-information-symbolic")
+        infoButton = gtk_button_new_from_icon_name("engram-info-symbolic")
         gtk_widget_add_css_class(infoButton, "engram-toolbar-icon")
         gtk_widget_set_valign(infoButton, GTK_ALIGN_CENTER)
         gtk_widget_set_tooltip_text(infoButton, "Info, Outline & Backlinks (Ctrl+Shift+I)")
@@ -94,7 +94,7 @@ final class MarkdownEditorView {
 
         moreMenuButton = gtk_menu_button_new()
         gtk_widget_add_css_class(moreMenuButton, "engram-toolbar-menu")
-        gtk_menu_button_set_icon_name(engram_as_menu_button(moreMenuButton), "view-more-symbolic")
+        gtk_menu_button_set_icon_name(engram_as_menu_button(moreMenuButton), "engram-more-symbolic")
         gtk_widget_set_valign(moreMenuButton, GTK_ALIGN_CENTER)
         gtk_widget_set_tooltip_text(moreMenuButton, "More")
         gtk_box_append(engram_as_box(headerBar), moreMenuButton)
@@ -126,7 +126,7 @@ final class MarkdownEditorView {
         gtk_widget_set_valign(lockBox, GTK_ALIGN_CENTER)
         gtk_widget_set_size_request(lockBox, 300, -1)
 
-        let lockIcon = gtk_image_new_from_icon_name("changes-prevent-symbolic")!
+        let lockIcon = gtk_image_new_from_icon_name("engram-locked-symbolic")!
         gtk_image_set_pixel_size(engram_as_image(lockIcon), 40)
         gtk_box_append(engram_as_box(lockBox), lockIcon)
 

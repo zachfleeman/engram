@@ -80,6 +80,9 @@ final class EngramLinuxApplication: @unchecked Sendable {
         gtk_window_set_default_size(engram_as_window(window), preferences.windowWidth, preferences.windowHeight)
         gtk_widget_add_css_class(window, "engram-window")
 
+        // Register custom SF-Symbol-inspired monochrome symbolic SVG icons
+        EngramIcons.register()
+
         // App icon lookup if installed in hicolor
         gtk_window_set_icon_name(engram_as_window(window), "engram")
 

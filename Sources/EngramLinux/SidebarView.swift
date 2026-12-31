@@ -50,7 +50,7 @@ final class SidebarView {
         let footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4)!
         gtk_widget_add_css_class(footer, "engram-sidebar-footer")
 
-        syncButton = gtk_button_new_from_icon_name("emblem-synchronizing-symbolic")
+        syncButton = gtk_button_new_from_icon_name("engram-sync-symbolic")
         gtk_widget_add_css_class(syncButton, "flat")
         gtk_widget_set_valign(syncButton, GTK_ALIGN_CENTER)
         gtk_widget_set_tooltip_text(syncButton, "Sync Now (Ctrl+Shift+R)")
@@ -63,7 +63,7 @@ final class SidebarView {
         gtk_widget_set_hexpand(syncStatusLabel, 1)
         gtk_box_append(engram_as_box(footer), syncStatusLabel)
 
-        settingsButton = gtk_button_new_from_icon_name("emblem-system-symbolic")
+        settingsButton = gtk_button_new_from_icon_name("engram-settings-symbolic")
         gtk_widget_add_css_class(settingsButton, "flat")
         gtk_widget_set_valign(settingsButton, GTK_ALIGN_CENTER)
         gtk_widget_set_tooltip_text(settingsButton, "Preferences (Ctrl+,)")
@@ -144,7 +144,7 @@ final class SidebarView {
             }
 
             if withDisclosure {
-                let chev = gtk_button_new_from_icon_name(isExpanded ? "pan-down-symbolic" : "pan-end-symbolic")!
+                let chev = gtk_button_new_from_icon_name(isExpanded ? "engram-chevron-down-symbolic" : "engram-chevron-right-symbolic")!
                 gtk_widget_add_css_class(chev, "flat")
                 gtk_widget_add_css_class(chev, "engram-chevron-btn")
                 gtk_widget_set_valign(chev, GTK_ALIGN_CENTER)
@@ -188,7 +188,7 @@ final class SidebarView {
         appendSectionRow(
             .notes,
             title: "Notes",
-            iconName: "document-edit-symbolic",
+            iconName: "engram-notes-symbolic",
             count: counts.notes,
             indent: 0,
             withDisclosure: hasSubsections,
@@ -202,16 +202,16 @@ final class SidebarView {
 
         if isNotesExpanded {
             if counts.untagged > 0 || selected == .untagged {
-                appendSectionRow(.untagged, title: "Untagged", iconName: "folder-templates-symbolic", count: counts.untagged, indent: 26)
+                appendSectionRow(.untagged, title: "Untagged", iconName: "engram-untagged-symbolic", count: counts.untagged, indent: 26)
             }
             if counts.todo > 0 || selected == .todo {
-                appendSectionRow(.todo, title: "Todo", iconName: "object-select-symbolic", count: counts.todo, indent: 26)
+                appendSectionRow(.todo, title: "Todo", iconName: "engram-todo-symbolic", count: counts.todo, indent: 26)
             }
             if counts.today > 0 || selected == .today {
-                appendSectionRow(.today, title: "Today", iconName: "x-office-calendar-symbolic", count: counts.today, indent: 26)
+                appendSectionRow(.today, title: "Today", iconName: "engram-today-symbolic", count: counts.today, indent: 26)
             }
             if counts.locked > 0 || selected == .locked {
-                appendSectionRow(.locked, title: "Locked", iconName: "changes-prevent-symbolic", count: counts.locked, indent: 26)
+                appendSectionRow(.locked, title: "Locked", iconName: "engram-locked-symbolic", count: counts.locked, indent: 26)
             }
         }
 
@@ -235,7 +235,7 @@ final class SidebarView {
 
                 if !node.children.isEmpty {
                     let isExpanded = expandedTags.contains(node.path)
-                    let chevron = gtk_button_new_from_icon_name(isExpanded ? "pan-down-symbolic" : "pan-end-symbolic")!
+                    let chevron = gtk_button_new_from_icon_name(isExpanded ? "engram-chevron-down-symbolic" : "engram-chevron-right-symbolic")!
                     gtk_widget_add_css_class(chevron, "flat")
                     gtk_widget_add_css_class(chevron, "engram-chevron-btn")
                     gtk_widget_set_valign(chevron, GTK_ALIGN_CENTER)
@@ -268,7 +268,7 @@ final class SidebarView {
                 gtk_box_append(engram_as_box(hbox), lbl)
 
                 if node.pinned {
-                    let pin = gtk_image_new_from_icon_name("view-pin-symbolic")!
+                    let pin = gtk_image_new_from_icon_name("engram-pin-symbolic")!
                     gtk_image_set_pixel_size(engram_as_image(pin), 11)
                     gtk_widget_add_css_class(pin, "engram-sidebar-icon")
                     gtk_box_append(engram_as_box(hbox), pin)
@@ -312,8 +312,8 @@ final class SidebarView {
 
         // Archive & Trash cleanly separated at bottom (matching Apple SidebarView)
         appendSpacer()
-        appendSectionRow(.archive, title: "Archive", iconName: "folder-symbolic", count: counts.archive)
-        appendSectionRow(.trash, title: "Trash", iconName: "user-trash-symbolic", count: counts.trash)
+        appendSectionRow(.archive, title: "Archive", iconName: "engram-archive-symbolic", count: counts.archive)
+        appendSectionRow(.trash, title: "Trash", iconName: "engram-trash-symbolic", count: counts.trash)
 
         if selectedIndex >= 0, let row = gtk_list_box_get_row_at_index(engram_as_list_box(listBox), selectedIndex) {
             gtk_list_box_select_row(engram_as_list_box(listBox), row)

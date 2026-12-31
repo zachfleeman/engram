@@ -56,7 +56,7 @@ final class NoteListView {
         gtk_label_set_ellipsize(engram_as_label(sectionTitleLabel), PANGO_ELLIPSIZE_END)
         gtk_box_append(engram_as_box(titleRow), sectionTitleLabel)
 
-        let chev = gtk_image_new_from_icon_name("pan-down-symbolic")!
+        let chev = gtk_image_new_from_icon_name("engram-chevron-down-symbolic")!
         gtk_image_set_pixel_size(engram_as_image(chev), 12)
         gtk_widget_add_css_class(chev, "engram-section-chevron")
         gtk_box_append(engram_as_box(titleRow), chev)
@@ -74,7 +74,7 @@ final class NoteListView {
         gtk_widget_set_visible(emptyTrashButton, 0)
         gtk_box_append(engram_as_box(header), emptyTrashButton)
 
-        newNoteButton = gtk_button_new_from_icon_name("document-new-symbolic")
+        newNoteButton = gtk_button_new_from_icon_name("engram-compose-symbolic")
         gtk_widget_add_css_class(newNoteButton, "engram-toolbar-icon")
         gtk_widget_set_valign(newNoteButton, GTK_ALIGN_CENTER)
         gtk_widget_set_tooltip_text(newNoteButton, "New Note (Ctrl+N)")
@@ -300,13 +300,13 @@ final class NoteListView {
             gtk_box_append(engram_as_box(top), titleLbl)
 
             if item.pinned || item.pinnedInScope {
-                let pinIcon = gtk_image_new_from_icon_name("view-pin-symbolic")!
-                gtk_image_set_pixel_size(engram_as_image(pinIcon), 11)
+                let pinIcon = gtk_image_new_from_icon_name("engram-pin-symbolic")!
+                gtk_image_set_pixel_size(engram_as_image(pinIcon), 12)
                 gtk_widget_add_css_class(pinIcon, "engram-card-pin")
                 gtk_box_append(engram_as_box(top), pinIcon)
             }
             if item.locked {
-                let lockIcon = gtk_image_new_from_icon_name("changes-prevent-symbolic")!
+                let lockIcon = gtk_image_new_from_icon_name("engram-locked-symbolic")!
                 gtk_image_set_pixel_size(engram_as_image(lockIcon), 11)
                 gtk_widget_add_css_class(lockIcon, "engram-card-lock")
                 gtk_box_append(engram_as_box(top), lockIcon)
