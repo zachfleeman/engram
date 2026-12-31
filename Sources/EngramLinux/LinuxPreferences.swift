@@ -2,6 +2,7 @@ import Foundation
 import EngramCore
 
 struct LinuxPreferences: Codable, Equatable {
+    var followOmarchyTheme: Bool = OmarchyTheme.isAvailable
     var followSystemAppearance: Bool = true
     var lightThemeID: String = EngramTheme.graphite.id
     var darkThemeID: String = EngramTheme.darkGraphite.id
@@ -38,6 +39,7 @@ struct LinuxPreferences: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let def = LinuxPreferences()
+        followOmarchyTheme = (try? c.decodeIfPresent(Bool.self, forKey: .followOmarchyTheme)) ?? def.followOmarchyTheme
         followSystemAppearance = (try? c.decodeIfPresent(Bool.self, forKey: .followSystemAppearance)) ?? def.followSystemAppearance
         lightThemeID = (try? c.decodeIfPresent(String.self, forKey: .lightThemeID)) ?? def.lightThemeID
         darkThemeID = (try? c.decodeIfPresent(String.self, forKey: .darkThemeID)) ?? def.darkThemeID
@@ -55,7 +57,10 @@ struct LinuxPreferences: Codable, Equatable {
         noteListWidth = (try? c.decodeIfPresent(Int32.self, forKey: .noteListWidth)) ?? def.noteListWidth
     }
 
-    func resolvedTheme(systemIsDark: Bool) -> EngramTheme {
+    func resolvedTheme(systemIsDark: Bool, omarchyTheme: EngramTheme? = nil) -> EngramTheme {
+        if followOmarchyTheme, let omarchyTheme {
+            return omarchyTheme
+        }
         if followSystemAppearance {
             return EngramTheme.theme(id: systemIsDark ? darkThemeID : lightThemeID)
         }
