@@ -139,6 +139,12 @@ mkdir -p \
 install -m 755 "${OUT_DIR}/engram" "${STAGE_DIR}/libexec/engram/engram-bin"
 install -m 755 "${OUT_DIR}/engram-cli" "${STAGE_DIR}/libexec/engram/engram-cli-bin"
 
+# Strip build-host RUNPATH baked in by SwiftPM (satisfies Fedora check-rpaths and avoids leaking build paths)
+if command -v patchelf >/dev/null 2>&1; then
+    patchelf --remove-rpath "${STAGE_DIR}/libexec/engram/engram-bin"
+    patchelf --remove-rpath "${STAGE_DIR}/libexec/engram/engram-cli-bin"
+fi
+
 # Relocatable launcher wrappers — resolve PREFIX relative to script path so the same
 # binaries work cleanly from /usr, /usr/local, ~/.local, or an unpacked tarball.
 cat > "${STAGE_DIR}/bin/engram" <<'EOF'

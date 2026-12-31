@@ -56,9 +56,10 @@ jobs:
       - name: Install Arch build & GTK4/WebKitGTK dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel git curl tar zstd sudo \
+            base-devel git curl tar zstd sudo patchelf \
             gtk4 libadwaita webkitgtk-6.0 sqlite openssl zlib libxml2 libsecret procps-ng \
             pkgconf python libedit ncurses
+          ln -sf /usr/lib/libncursesw.so.6 /usr/lib/libncurses.so.6
           useradd -m -s /bin/bash builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
 
@@ -74,7 +75,7 @@ jobs:
           path: |
             /home/builder/.local/share/swiftly
             /home/builder/.local/bin
-          key: swiftly-arch-x86_64-v2
+          key: swiftly-arch-ubuntu2604-x86_64-v1
 
       - name: Install Swift 6 toolchain via swiftly
         run: |
@@ -87,7 +88,7 @@ jobs:
               TMP="$(mktemp -d)"
               curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
               tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
-              (cd "$TMP" && "$TMP/swiftly" init --assume-yes --platform ubuntu24.04)
+              (cd "$TMP" && "$TMP/swiftly" init --assume-yes --platform ubuntu26.04)
               rm -rf "$TMP"
             fi
             . "$SWIFTLY_HOME_DIR/env.sh"
@@ -134,7 +135,7 @@ jobs:
           sudo apt-get install -y \
             libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev \
             libsqlite3-dev libssl-dev zlib1g-dev libcurl4-openssl-dev libxml2-dev \
-            libsecret-tools pkg-config desktop-file-utils
+            libsecret-tools pkg-config desktop-file-utils patchelf
 
       - name: Cache Swift toolchain (Ubuntu)
         uses: actions/cache@v4
@@ -191,7 +192,7 @@ jobs:
             libedit-devel libuuid-devel libstdc++-static \
             gtk4-devel libadwaita-devel webkitgtk6.0-devel \
             sqlite-devel openssl-devel zlib-devel libcurl-devel libxml2-devel \
-            libsecret procps-ng desktop-file-utils
+            libsecret procps-ng desktop-file-utils patchelf
 
       - name: Checkout repository
         uses: actions/checkout@v4
