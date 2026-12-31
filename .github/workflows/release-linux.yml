@@ -1,0 +1,245 @@
+name: Release Linux
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.3). Defaults to latest tag or 0.0.0-dev.'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Upload built Linux packages to the matching GitHub Release (requires tag v<version>)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+            PUB="true"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            TAG="v${VER}"
+            PUB="${{ inputs.publish_release }}"
+          else
+            VER="0.0.0"
+            TAG=""
+            PUB="false"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${PUB}" >> "$GITHUB_OUTPUT"
+
+  build-arch:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch build & GTK4/WebKitGTK dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl tar zstd sudo \
+            gtk4 libadwaita webkitgtk-6.0 sqlite openssl zlib libxml2 libsecret procps-ng \
+            pkgconf python
+          useradd -m -s /bin/bash builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fix workspace ownership for non-root makepkg
+        run: chown -R builder:builder "${GITHUB_WORKSPACE}"
+
+      - name: Cache Swift toolchain (Arch)
+        uses: actions/cache@v4
+        with:
+          path: /home/builder/.local/share/swiftly
+          key: swiftly-arch-x86_64-v1
+
+      - name: Install Swift 6 toolchain via swiftly
+        run: |
+          su - builder -c '
+            set -euo pipefail
+            if [ ! -x "$HOME/.local/share/swiftly/bin/swift" ]; then
+              TMP="$(mktemp -d)"
+              curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
+              tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
+              "$TMP/swiftly" init --assume-yes --platform ubuntu24.04
+              rm -rf "$TMP"
+            fi
+            export PATH="$HOME/.local/share/swiftly/bin:$PATH"
+            swift --version
+          '
+
+      - name: Test and package Arch/Omarchy release artifacts
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          su - builder -c "
+            set -euo pipefail
+            export PATH=\"\$HOME/.local/share/swiftly/bin:\$PATH\"
+            cd \"${GITHUB_WORKSPACE}\"
+            swift test
+            ./Scripts/package-linux.sh \"${VERSION}\" --distro arch --formats tar,arch --repo \"${REPO}\"
+          "
+
+      - name: Upload Arch/Omarchy artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: engram-linux-arch
+          path: |
+            dist/engram-*-linux-arch-*.tar.gz
+            dist/engram-bin-*.pkg.tar.*
+            dist/PKGBUILD
+            dist/engram.install
+
+  build-ubuntu:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ubuntu GTK4/WebKitGTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev \
+            libsqlite3-dev libssl-dev zlib1g-dev libcurl4-openssl-dev libxml2-dev \
+            libsecret-tools pkg-config desktop-file-utils
+
+      - name: Setup Swift 6
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0"
+
+      - name: Test and package Ubuntu/Debian release artifacts
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          swift test
+          ./Scripts/package-linux.sh "${VERSION}" --distro ubuntu --formats tar,deb --repo "${REPO}"
+
+      - name: Verify .deb package install cleanly without Swift in PATH
+        run: |
+          sudo apt-get install -y ./dist/engram_*_amd64.deb
+          env -i HOME=/tmp PATH=/usr/bin:/bin /usr/bin/engram-cli --version
+
+      - name: Upload Ubuntu/Debian artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: engram-linux-ubuntu
+          path: |
+            dist/engram-*-linux-ubuntu-*.tar.gz
+            dist/engram_*.deb
+
+  build-fedora:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    steps:
+      - name: Install Fedora build & GTK4/WebKitGTK dependencies
+        run: |
+          dnf install -y \
+            git curl tar rpm-build gcc gcc-c++ clang lld pkgconf-pkg-config python3 \
+            gtk4-devel libadwaita-devel webkitgtk6.0-devel \
+            sqlite-devel openssl-devel zlib-devel libcurl-devel libxml2-devel \
+            libsecret procps-ng desktop-file-utils
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Swift toolchain (Fedora)
+        uses: actions/cache@v4
+        with:
+          path: /root/.local/share/swiftly
+          key: swiftly-fedora-x86_64-v1
+
+      - name: Install Swift 6 toolchain via swiftly
+        run: |
+          if [ ! -x "$HOME/.local/share/swiftly/bin/swift" ]; then
+            TMP="$(mktemp -d)"
+            curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
+            tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
+            "$TMP/swiftly" init --assume-yes --platform fedora39
+            rm -rf "$TMP"
+          fi
+          export PATH="$HOME/.local/share/swiftly/bin:$PATH"
+          swift --version
+
+      - name: Test and package Fedora release artifacts
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          export PATH="$HOME/.local/share/swiftly/bin:$PATH"
+          swift test
+          ./Scripts/package-linux.sh "${VERSION}" --distro fedora --formats tar,rpm --repo "${REPO}"
+
+      - name: Verify .rpm package install cleanly without Swift in PATH
+        run: |
+          dnf install -y ./dist/engram-*.rpm
+          env -i HOME=/tmp PATH=/usr/bin:/bin /usr/bin/engram-cli --version
+
+      - name: Upload Fedora artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: engram-linux-fedora
+          path: |
+            dist/engram-*-linux-fedora-*.tar.gz
+            dist/engram-*.rpm
+
+  publish-release:
+    needs: [resolve-version, build-arch, build-ubuntu, build-fedora]
+    if: ${{ needs.resolve-version.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS-linux.txt
+        run: |
+          cd release-assets
+          sha256sum engram* PKGBUILD engram.install > SHA256SUMS-linux.txt
+          cat SHA256SUMS-linux.txt
+
+      - name: Publish Linux assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Engram ${VERSION}" \
+              --generate-notes
+          fi

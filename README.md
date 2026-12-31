@@ -16,13 +16,40 @@ To upgrade later: `brew update && brew upgrade engram`.
 
 ## Install (Linux)
 
-Requires Swift 6.0+, `gtk4`, `libadwaita-1`, `webkitgtk-6.0`, `sqlite3`, `openssl`, and `zlib`:
+Prebuilt Linux releases (with the Swift runtime bundled — no Swift toolchain required) are published to [GitHub Releases](https://github.com/zachfleeman/engram/releases) on every `v*` tag for **Arch / Omarchy**, **Ubuntu / Debian**, and **Fedora**.
+
+### Quick Install from GitHub Releases (SHA-256 Verified)
+
+```sh
+# User-local install into ~/.local/bin (no sudo required)
+curl -fsSL https://raw.githubusercontent.com/zachfleeman/engram/main/Scripts/install-linux-release.sh | bash
+
+# Or install the native system package (.pkg.tar.zst / .deb / .rpm) via sudo
+curl -fsSL https://raw.githubusercontent.com/zachfleeman/engram/main/Scripts/install-linux-release.sh | bash -s -- --system
+```
+
+Or download directly from [GitHub Releases](https://github.com/zachfleeman/engram/releases):
+- **Arch / Omarchy**: `sudo pacman -U ./engram-bin-<version>-1-x86_64.pkg.tar.zst` (or build with the attached `PKGBUILD`)
+- **Ubuntu / Debian**: `sudo apt install ./engram_<version>_amd64.deb`
+- **Fedora**: `sudo dnf install ./engram-<version>-1.x86_64.rpm`
+
+Runtime dependencies: `gtk4`, `libadwaita`, `webkitgtk-6.0`, `sqlite`, `openssl`, `zlib`, `libcurl`, `libxml2`, and `libsecret`.
+
+### Build from Source (Linux)
+
+Requires Swift 6.0+ and the corresponding `-dev` / `-devel` headers:
 
 ```sh
 ./Scripts/install-linux.sh
 ```
 
-This builds optimized release binaries (`engram` + `engram-cli`) and installs them to `~/.local/bin/` along with the desktop entry and icon.
+To build self-contained release packages locally:
+
+```sh
+./Scripts/package-linux.sh 0.1.3 --formats tar,arch   # Arch / Omarchy
+./Scripts/package-linux.sh 0.1.3 --formats tar,deb    # Ubuntu / Debian
+./Scripts/package-linux.sh 0.1.3 --formats tar,rpm    # Fedora
+```
 
 ## Highlights
 

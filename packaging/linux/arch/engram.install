@@ -1,0 +1,17 @@
+post_install() {
+    update-desktop-database -q /usr/share/applications 2>/dev/null || true
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+    echo ":: Engram installed (/usr/bin/engram and /usr/bin/engram-cli)."
+    echo ":: To enable background sync when Engram is closed:"
+    echo "   systemctl --user enable --now engram-sync.timer"
+}
+
+post_upgrade() {
+    update-desktop-database -q /usr/share/applications 2>/dev/null || true
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+}
+
+post_remove() {
+    update-desktop-database -q /usr/share/applications 2>/dev/null || true
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Engram Background Note Sync
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecCondition=/bin/sh -c '! pgrep -u "$(id -u)" -x engram-bin >/dev/null 2>&1'
+ExecStart=@ENGRAM_CLI_PATH@ sync

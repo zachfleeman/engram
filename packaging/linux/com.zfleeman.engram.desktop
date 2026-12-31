@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Engram
+Comment=Local-first Markdown notes
+Exec=engram %u
+Icon=engram
+Terminal=false
+Categories=Office;Utility;TextEditor;
+StartupWMClass=com.zfleeman.engram
+MimeType=x-scheme-handler/engram;text/markdown;

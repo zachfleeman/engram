@@ -1,0 +1,66 @@
+%global debug_package %{nil}
+%global _build_id_links none
+%define __strip /bin/true
+
+Name:           engram
+Version:        @VERSION@
+Release:        1%{?dist}
+Summary:        Local-first Markdown notes app with live formatting, encryption, and sync
+License:        MIT
+URL:            https://github.com/@REPO@
+AutoReqProv:    no
+
+Requires:       gtk4
+Requires:       libadwaita
+Requires:       webkitgtk6.0
+Requires:       sqlite-libs
+Requires:       openssl-libs
+Requires:       zlib-ng-compat
+Requires:       libcurl
+Requires:       libxml2
+Requires:       libsecret
+Requires:       procps-ng
+
+%description
+An independent, local-first Markdown notes app with live interactive formatting,
+nested tags, encrypted notes, and cross-platform sync (iCloud, WebDAV, Linked
+Folder, and Folder Sync), bundled with engram-cli and its MCP server.
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}/usr/bin \
+         %{buildroot}/usr/libexec/engram \
+         %{buildroot}/usr/lib/engram \
+         %{buildroot}/usr/lib/systemd/user \
+         %{buildroot}/usr/share/applications \
+         %{buildroot}/usr/share/icons/hicolor/512x512/apps
+
+cp -a @STAGE_DIR@/bin/* %{buildroot}/usr/bin/
+cp -a @STAGE_DIR@/libexec/engram/* %{buildroot}/usr/libexec/engram/
+cp -a @STAGE_DIR@/lib/engram/* %{buildroot}/usr/lib/engram/
+cp -a @STAGE_DIR@/share/applications/com.zfleeman.engram.desktop %{buildroot}/usr/share/applications/
+if [ -f @STAGE_DIR@/share/icons/hicolor/512x512/apps/engram.png ]; then
+    cp -a @STAGE_DIR@/share/icons/hicolor/512x512/apps/engram.png %{buildroot}/usr/share/icons/hicolor/512x512/apps/
+fi
+sed 's|@ENGRAM_CLI_PATH@|/usr/bin/engram-cli|g' @STAGE_DIR@/lib/systemd/user/engram-sync.service \
+    > %{buildroot}/usr/lib/systemd/user/engram-sync.service
+cp -a @STAGE_DIR@/lib/systemd/user/engram-sync.timer %{buildroot}/usr/lib/systemd/user/
+
+%post
+update-desktop-database -q /usr/share/applications 2>/dev/null || true
+gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+
+%postun
+update-desktop-database -q /usr/share/applications 2>/dev/null || true
+gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+
+%files
+/usr/bin/engram
+/usr/bin/engram-cli
+/usr/libexec/engram/engram-bin
+/usr/libexec/engram/engram-cli-bin
+/usr/lib/engram
+/usr/lib/systemd/user/engram-sync.service
+/usr/lib/systemd/user/engram-sync.timer
+/usr/share/applications/com.zfleeman.engram.desktop
+/usr/share/icons/hicolor/512x512/apps/engram.png

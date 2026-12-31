@@ -1,0 +1,61 @@
+# Maintainer: Zach Fleeman <https://github.com/@REPO@>
+pkgname=engram-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Local-first Markdown notes app with live formatting, encryption, and cross-platform sync"
+arch=('@ARCH@')
+url="https://github.com/@REPO@"
+license=('MIT')
+depends=(
+    'gtk4'
+    'libadwaita'
+    'webkitgtk-6.0'
+    'sqlite'
+    'openssl'
+    'zlib'
+    'curl'
+    'libxml2'
+    'libsecret'
+    'procps-ng'
+)
+optdepends=(
+    'gnome-keyring: Store iCloud and WebDAV credentials in the system keyring'
+    'kwallet: Store iCloud and WebDAV credentials in KWallet'
+)
+provides=('engram')
+conflicts=('engram')
+options=('!strip' '!debug')
+install=engram.install
+source=("engram-${pkgver}-linux-arch-${arch[0]}.tar.gz::https://github.com/@REPO@/releases/download/v${pkgver}/engram-${pkgver}-linux-arch-${arch[0]}.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+    cd "${srcdir}/engram-${pkgver}"
+
+    install -d "${pkgdir}/usr/bin" \
+               "${pkgdir}/usr/libexec/engram" \
+               "${pkgdir}/usr/lib/engram" \
+               "${pkgdir}/usr/lib/systemd/user" \
+               "${pkgdir}/usr/share/applications" \
+               "${pkgdir}/usr/share/icons/hicolor/512x512/apps"
+
+    install -m 755 bin/engram "${pkgdir}/usr/bin/engram"
+    install -m 755 bin/engram-cli "${pkgdir}/usr/bin/engram-cli"
+    install -m 755 libexec/engram/engram-bin "${pkgdir}/usr/libexec/engram/engram-bin"
+    install -m 755 libexec/engram/engram-cli-bin "${pkgdir}/usr/libexec/engram/engram-cli-bin"
+
+    cp -a lib/engram/. "${pkgdir}/usr/lib/engram/"
+
+    install -m 644 share/applications/com.zfleeman.engram.desktop \
+        "${pkgdir}/usr/share/applications/com.zfleeman.engram.desktop"
+    if [ -f share/icons/hicolor/512x512/apps/engram.png ]; then
+        install -m 644 share/icons/hicolor/512x512/apps/engram.png \
+            "${pkgdir}/usr/share/icons/hicolor/512x512/apps/engram.png"
+    fi
+
+    sed 's|@ENGRAM_CLI_PATH@|/usr/bin/engram-cli|g' lib/systemd/user/engram-sync.service \
+        > "${pkgdir}/usr/lib/systemd/user/engram-sync.service"
+    chmod 644 "${pkgdir}/usr/lib/systemd/user/engram-sync.service"
+    install -m 644 lib/systemd/user/engram-sync.timer \
+        "${pkgdir}/usr/lib/systemd/user/engram-sync.timer"
+}
