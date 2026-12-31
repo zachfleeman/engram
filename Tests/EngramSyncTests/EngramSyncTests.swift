@@ -1,6 +1,7 @@
 import Testing
+@testable import EngramCore
 @testable import EngramSync
 
 @Test func syncVersionMatchesCore() {
-    #expect(EngramSyncVersion.current == "0.1.0")
+    #expect(EngramSyncVersion.current == EngramCoreVersion.current)
 }
