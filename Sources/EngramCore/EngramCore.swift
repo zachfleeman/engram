@@ -1,7 +1,7 @@
 import Foundation
 
 public enum EngramCoreVersion {
-    public static let current = "0.1.3"
+    public static let current = "0.1.4"
     public static let bundleIdentifier = "com.zfleeman.engram"
     public static let cloudKitContainerIdentifier = "iCloud.com.zfleeman.engram"
     #if os(iOS)
