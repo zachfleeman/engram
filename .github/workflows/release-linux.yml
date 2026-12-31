@@ -80,14 +80,19 @@ jobs:
         run: |
           su - builder -c '
             set -euo pipefail
-            if [ ! -f "$HOME/.local/share/swiftly/env.sh" ]; then
+            export SWIFTLY_HOME_DIR="/home/builder/.local/share/swiftly"
+            export SWIFTLY_BIN_DIR="/home/builder/.local/share/swiftly/bin"
+            export SWIFTLY_TOOLCHAINS_DIR="/home/builder/.local/share/swiftly/toolchains"
+            if [ ! -f "$SWIFTLY_HOME_DIR/env.sh" ]; then
               TMP="$(mktemp -d)"
               curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
               tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
-              "$TMP/swiftly" init --assume-yes --platform ubuntu24.04
+              (cd "$TMP" && "$TMP/swiftly" init --assume-yes --platform ubuntu24.04)
               rm -rf "$TMP"
             fi
-            . "$HOME/.local/share/swiftly/env.sh"
+            . "$SWIFTLY_HOME_DIR/env.sh"
+            TC_DIR="$(swiftly use --print-location)"
+            export PATH="${TC_DIR}/usr/bin:${PATH}"
             swift --version
           '
 
@@ -98,7 +103,9 @@ jobs:
         run: |
           su - builder -c "
             set -euo pipefail
-            . \"\$HOME/.local/share/swiftly/env.sh\"
+            . /home/builder/.local/share/swiftly/env.sh
+            TC_DIR=\"\$(swiftly use --print-location)\"
+            export PATH=\"\${TC_DIR}/usr/bin:\${PATH}\"
             cd \"${GITHUB_WORKSPACE}\"
             swift test
             ./Scripts/package-linux.sh \"${VERSION}\" --distro arch --formats tar,arch --repo \"${REPO}\"
@@ -198,23 +205,32 @@ jobs:
           key: swiftly-fedora-x86_64-v2
 
       - name: Install Swift 6 toolchain via swiftly
+        shell: bash
         run: |
-          if [ ! -f "$HOME/.local/share/swiftly/env.sh" ]; then
+          export SWIFTLY_HOME_DIR="/root/.local/share/swiftly"
+          export SWIFTLY_BIN_DIR="/root/.local/share/swiftly/bin"
+          export SWIFTLY_TOOLCHAINS_DIR="/root/.local/share/swiftly/toolchains"
+          if [ ! -f "$SWIFTLY_HOME_DIR/env.sh" ]; then
             TMP="$(mktemp -d)"
             curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
             tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
-            "$TMP/swiftly" init --assume-yes --platform fedora39
+            (cd "$TMP" && "$TMP/swiftly" init --assume-yes --platform fedora39)
             rm -rf "$TMP"
           fi
-          . "$HOME/.local/share/swiftly/env.sh"
+          . "$SWIFTLY_HOME_DIR/env.sh"
+          TC_DIR="$(swiftly use --print-location)"
+          export PATH="${TC_DIR}/usr/bin:${PATH}"
           swift --version
 
       - name: Test and package Fedora release artifacts
+        shell: bash
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           REPO: ${{ github.repository }}
         run: |
-          . "$HOME/.local/share/swiftly/env.sh"
+          . /root/.local/share/swiftly/env.sh
+          TC_DIR="$(swiftly use --print-location)"
+          export PATH="${TC_DIR}/usr/bin:${PATH}"
           swift test
           ./Scripts/package-linux.sh "${VERSION}" --distro fedora --formats tar,rpm --repo "${REPO}"
 
