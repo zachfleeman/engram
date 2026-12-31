@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
 
 public struct ImportOptions: Sendable {
     public var keepOriginalDates: Bool
@@ -690,7 +693,7 @@ private final class ENEXStreamParser: NSObject, XMLParserDelegate {
     func parse(data: Data) -> [ParsedENEXNote] {
         let parser = XMLParser(data: data)
         parser.delegate = self
-        parser.parse()
+        _ = parser.parse()
         return notes
     }
 

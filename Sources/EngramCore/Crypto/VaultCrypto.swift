@@ -1,8 +1,16 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
+#if canImport(CommonCrypto)
 import CommonCrypto
+#endif
+#if canImport(Security)
 import Security
+#endif
+#if canImport(LocalAuthentication)
 import LocalAuthentication
+#endif
 
 public struct VaultKeyRecord: Codable, Sendable, Equatable, Hashable {
     public var keyID: String
@@ -87,12 +95,17 @@ public enum VaultCrypto {
     private static let verifierPlaintext = Data("engram-vault-verifier-v1".utf8)
 
     public static func randomBytes(_ count: Int) -> Data {
+        #if canImport(Security)
         var buf = [UInt8](repeating: 0, count: count)
         _ = SecRandomCopyBytes(kSecRandomDefault, count, &buf)
         return Data(buf)
+        #else
+        return LinuxCryptoHelpers.randomBytes(count)
+        #endif
     }
 
     public static func deriveKEK(password: String, salt: Data, iterations: UInt32 = defaultIterations) throws -> SymmetricKey {
+        #if canImport(CommonCrypto)
         let passData = Data(password.utf8)
         var derived = Data(count: 32)
         let status = derived.withUnsafeMutableBytes { derivedPtr in
@@ -116,6 +129,10 @@ public enum VaultCrypto {
             throw EngramError.invalidPassword
         }
         return SymmetricKey(data: derived)
+        #else
+        let derived = try LinuxCryptoHelpers.pbkdf2HMACSHA512(password: password, salt: salt, iterations: iterations, keyLength: 32)
+        return SymmetricKey(data: derived)
+        #endif
     }
 
     public static func parseIterations(from kdfParams: String) -> UInt32 {
@@ -235,6 +252,7 @@ public enum VaultCrypto {
 // MARK: - Keychain + Touch ID Session Cache
 
 public enum BiometricVaultCache {
+    #if canImport(LocalAuthentication) && canImport(Security)
     private static let service = "com.zfleeman.engram.vault.datakey"
 
     public static func canUseTouchID() -> Bool {
@@ -338,6 +356,15 @@ public enum BiometricVaultCache {
         ]
         SecItemDelete(query as CFDictionary)
     }
+    #else
+    public static func canUseTouchID() -> Bool { false }
+    public static func biometryDisplayName() -> String { "Biometrics" }
+    public static func biometrySystemImage() -> String { "lock" }
+    public static func authenticateWithTouchID(reason: String = "Unlock your locked Engram notes") async -> Bool { false }
+    public static func storeCachedKey(_ dataKey: SymmetricKey, keyID: String) throws {}
+    public static func loadCachedKey(keyID: String) -> SymmetricKey? { nil }
+    public static func clearCachedKey(keyID: String) {}
+    #endif
 }
 
 // MARK: - DatabaseWriter & DatabaseReader Vault Extensions

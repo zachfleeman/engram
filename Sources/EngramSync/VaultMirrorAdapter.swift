@@ -1022,6 +1022,7 @@ public actor VaultMirrorAdapter {
     private func safeTrashOrRemoveItem(at url: URL) -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return true }
+        #if os(macOS) || os(iOS)
         do {
             try fm.trashItem(at: url, resultingItemURL: nil)
             return true
@@ -1039,6 +1040,14 @@ public actor VaultMirrorAdapter {
                 return !fm.fileExists(atPath: url.path)
             }
         }
+        #else
+        do {
+            try fm.removeItem(at: url)
+            return true
+        } catch {
+            return !fm.fileExists(atPath: url.path)
+        }
+        #endif
     }
 
     private static func shouldFallbackFromTrashError(_ error: Error, for url: URL) -> Bool {
@@ -1964,7 +1973,9 @@ private final class VaultDirectoryWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zfleeman.engram.vault.watcher", qos: .utility)
     private let lock = NSLock()
 
+    #if canImport(Darwin)
     private var dirSources: [DispatchSourceFileSystemObject] = []
+    #endif
     private var pollTimer: DispatchSourceTimer?
     private var debounceWorkItem: DispatchWorkItem?
     private var callback: (@Sendable () -> Void)?
@@ -2002,6 +2013,7 @@ private final class VaultDirectoryWatcher: @unchecked Sendable {
     }
 
     func stop() {
+        #if canImport(Darwin)
         let (sources, timer, workItem) = lock.withLock { () -> ([DispatchSourceFileSystemObject], DispatchSourceTimer?, DispatchWorkItem?) in
             let s = self.dirSources
             let t = self.pollTimer
@@ -2018,6 +2030,19 @@ private final class VaultDirectoryWatcher: @unchecked Sendable {
         for src in sources {
             src.cancel()
         }
+        #else
+        let (timer, workItem) = lock.withLock { () -> (DispatchSourceTimer?, DispatchWorkItem?) in
+            let t = self.pollTimer
+            let w = self.debounceWorkItem
+            self.pollTimer = nil
+            self.debounceWorkItem = nil
+            self.callback = nil
+            self.isRunning = false
+            return (t, w)
+        }
+        workItem?.cancel()
+        timer?.cancel()
+        #endif
     }
 
     func setSuppressed(_ flag: Bool) {
@@ -2036,6 +2061,7 @@ private final class VaultDirectoryWatcher: @unchecked Sendable {
     }
 
     private func installDirectorySources() {
+        #if canImport(Darwin)
         let dirs = collectNonHiddenDirectories()
         var newSources: [DispatchSourceFileSystemObject] = []
 
@@ -2068,6 +2094,7 @@ private final class VaultDirectoryWatcher: @unchecked Sendable {
         if !lock.withLock({ isRunning }) {
             for s in newSources { s.cancel() }
         }
+        #endif
     }
 
     private func scheduleDebouncedCheck() {

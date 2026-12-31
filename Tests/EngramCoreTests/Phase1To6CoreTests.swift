@@ -1,6 +1,8 @@
 import Foundation
 import Testing
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 @testable import EngramCore
 
 @Suite("Phase 1-6 Core Foundations")

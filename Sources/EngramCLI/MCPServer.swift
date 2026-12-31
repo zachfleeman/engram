@@ -31,7 +31,7 @@ public struct MCPServer: Sendable {
             guard !trimmed.isEmpty else { continue }
             if let response = await handleRequestJSON(trimmed) {
                 print(response)
-                fflush(stdout)
+                fflush(nil)
             }
         }
     }

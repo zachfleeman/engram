@@ -1,3 +1,4 @@
+#if canImport(CloudKit)
 import Foundation
 import CloudKit
 import Network
@@ -1515,3 +1516,4 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
         await buildAttachmentRecord(blobHash: blobHash, recordID: Self.attachmentRecordID(blobHash: blobHash))
     }
 }
+#endif

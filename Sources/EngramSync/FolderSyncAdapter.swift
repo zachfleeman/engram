@@ -302,6 +302,7 @@ public actor FolderSyncAdapter {
     }
 
     private func coordinatedRead(url: URL) throws -> Data {
+        #if os(macOS) || os(iOS)
         var coordinatorError: NSError?
         var readResult: Result<Data, Error>?
         let coordinator = NSFileCoordinator()
@@ -311,11 +312,13 @@ public actor FolderSyncAdapter {
         if let readResult {
             return try readResult.get()
         }
+        #endif
         return try Data(contentsOf: url)
     }
 
     private func coordinatedWrite(data: Data, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(macOS) || os(iOS)
         var coordinatorError: NSError?
         var writeResult: Result<Void, Error>?
         let coordinator = NSFileCoordinator()
@@ -325,6 +328,7 @@ public actor FolderSyncAdapter {
         if let writeResult, case .success = writeResult {
             return
         }
+        #endif
         try data.write(to: url, options: [.atomic])
     }
 }

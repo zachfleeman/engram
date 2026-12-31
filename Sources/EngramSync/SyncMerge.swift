@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import EngramCore
 
 /// Canonical, transport-independent note snapshot used by the pure 3-way merge engine,

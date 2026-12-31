@@ -120,7 +120,11 @@ struct DatabaseEngineTests {
         #expect(!EngramEngine.hasAppGroupEntitlement(for: EngramCoreVersion.appGroupIdentifier))
         let dir = EngramEngine.defaultDataDirectory()
         #expect(!dir.path.contains("/Group Containers/"))
+        #if os(Linux)
+        #expect(dir.lastPathComponent == "engram")
+        #else
         #expect(dir.lastPathComponent == "Engram")
+        #endif
     }
 
     @Test func duplicateTitleCheckAndCrossNoteHeadingLookup() async throws {

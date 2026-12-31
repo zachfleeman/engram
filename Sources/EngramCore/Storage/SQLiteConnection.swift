@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(SQLite3)
 import SQLite3
+#else
+import CSQLite
+#endif
 
 /// Safe, zero-dependency Swift wrapper around macOS's built-in `libsqlite3` (with FTS5).
 /// Designed to be owned exclusively by a single serialized actor (`DatabaseWriter`) or a dedicated reader (`DatabaseReader`).

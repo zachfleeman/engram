@@ -1,6 +1,10 @@
 import Foundation
+#if canImport(CloudKit)
 import CloudKit
+#endif
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Testing
 @testable import EngramSync
 @testable import EngramCore
@@ -384,6 +388,7 @@ struct VaultMirrorAndCloudKitTests {
         #expect(detected == true)
     }
 
+    #if canImport(CloudKit)
     // MARK: - 3. CloudKit Multi-Record Roundtrip Tests (ENVaultKey, ENTag, ENAttachment, ENNote)
 
     @Test func cloudKitVaultKeyEncodeDecodeRoundtrip() throws {
@@ -681,6 +686,7 @@ struct VaultMirrorAndCloudKitTests {
         let skipped = await adapterA.buildAttachmentRecordForTesting(blobHash: sealedHash)
         #expect(skipped == nil)
     }
+    #endif
 
     // MARK: - 4. Security & Bug Audit Regression Tests
 
@@ -894,6 +900,7 @@ struct VaultMirrorAndCloudKitTests {
         #expect(resurrectedNote?.body.contains("Edited externally after permanent delete") == true)
     }
 
+    #if canImport(CloudKit)
     @Test func cloudKitLargeLockedNoteRoundtripsViaCipherAssetAndInitCleansLeftoversAndAccountSwitch() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("engram-ck-large-locked-\(UUID().uuidString)", isDirectory: true)
@@ -1015,6 +1022,7 @@ struct VaultMirrorAndCloudKitTests {
         let allNotes = try await engine.reader.listNotes(section: .notes)
         #expect(allNotes.count == 1)
     }
+    #endif
 }
 
 private final class WatcherFlagBox: @unchecked Sendable {

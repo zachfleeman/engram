@@ -1,6 +1,6 @@
 # Engram
 
-An independent, clean-room, open-source Markdown notes app for **macOS, iPhone, and iPad**, written **100% in Swift** (SwiftUI + AppKit/UIKit + pure TextKit 2).
+An independent, clean-room, open-source Markdown notes app for **macOS, iPhone, iPad, and Linux**, written **100% in Swift** (SwiftUI + AppKit/UIKit + pure TextKit 2 on Apple; native GTK4 / Libadwaita + WebKitGTK 6.0 on Linux).
 
 ## Install (macOS)
 
@@ -13,6 +13,16 @@ brew install --cask engram
 ```
 
 To upgrade later: `brew update && brew upgrade engram`.
+
+## Install (Linux)
+
+Requires Swift 6.0+, `gtk4`, `libadwaita-1`, `webkitgtk-6.0`, `sqlite3`, `openssl`, and `zlib`:
+
+```sh
+./Scripts/install-linux.sh
+```
+
+This builds optimized release binaries (`engram` + `engram-cli`) and installs them to `~/.local/bin/` along with the desktop entry and icon.
 
 ## Highlights
 

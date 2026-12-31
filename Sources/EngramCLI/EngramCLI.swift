@@ -142,12 +142,12 @@ struct EngramCLIMain {
                 print("Sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
 
             default:
-                fputs("Unknown command: \(command)\n", stderr)
+                FileHandle.standardError.write(Data("Unknown command: \(command)\n".utf8))
                 printUsage()
                 exit(1)
             }
         } catch {
-            fputs("Error: \(error.localizedDescription)\n", stderr)
+            FileHandle.standardError.write(Data("Error: \(error.localizedDescription)\n".utf8))
             exit(1)
         }
     }
@@ -178,7 +178,7 @@ struct EngramCLIMain {
 
     private static func printUsage() {
         print("""
-        engram-cli \(EngramCoreVersion.current) — Native macOS Engram CLI & MCP Server
+        engram-cli \(EngramCoreVersion.current) — Native Engram CLI & MCP Server
 
         Commands:
           search <query> [--json]

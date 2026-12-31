@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 
 public struct OCRWordBox: Codable, Sendable, Equatable {
     public var text: String

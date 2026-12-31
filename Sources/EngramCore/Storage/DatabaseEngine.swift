@@ -1,6 +1,10 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
+#if canImport(Security)
 import Security
+#endif
 
 public enum EngineEvent: Sendable, Equatable {
     case notesChanged(Set<String>)
@@ -1941,7 +1945,7 @@ public final class EngramEngine: Sendable {
     /// On macOS, `FileManager.containerURL(forSecurityApplicationGroupIdentifier:)` can return a non-nil
     /// `~/Library/Group Containers/<id>` URL even when unentitled, which macOS 15+ then rejects with EPERM.
     public static func hasAppGroupEntitlement(for groupID: String) -> Bool {
-        #if os(macOS)
+        #if os(macOS) && canImport(Security)
         guard let task = SecTaskCreateFromSelf(nil) else { return false }
         guard let groups = SecTaskCopyValueForEntitlement(
             task,
@@ -1951,16 +1955,26 @@ public final class EngramEngine: Sendable {
             return false
         }
         return groups.contains(groupID)
-        #else
+        #elseif os(iOS)
         return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) != nil
+        #else
+        return false
         #endif
     }
 
-    /// Standard non-group Application Support directory (`~/Library/Application Support/Engram`).
+    /// Standard non-group Application Support / XDG data directory.
     public static func applicationSupportDataDirectory() -> URL {
+        #if os(Linux)
+        if let xdg = ProcessInfo.processInfo.environment["XDG_DATA_HOME"], !xdg.isEmpty {
+            return URL(fileURLWithPath: xdg, isDirectory: true).appendingPathComponent("engram", isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/share/engram", isDirectory: true)
+        #else
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return appSupport.appendingPathComponent("Engram", isDirectory: true)
+        #endif
     }
 
     /// Default App Group / Application Support data directory.
@@ -1971,6 +1985,7 @@ public final class EngramEngine: Sendable {
             return URL(fileURLWithPath: envDir, isDirectory: true)
         }
         let appSupportDir = applicationSupportDataDirectory()
+        #if os(macOS) || os(iOS)
         if hasAppGroupEntitlement(for: EngramCoreVersion.appGroupIdentifier),
            let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: EngramCoreVersion.appGroupIdentifier) {
             let groupDir = groupURL.appendingPathComponent("Library", isDirectory: true)
@@ -1982,6 +1997,7 @@ public final class EngramEngine: Sendable {
             }
             return groupDir
         }
+        #endif
         return appSupportDir
     }
 

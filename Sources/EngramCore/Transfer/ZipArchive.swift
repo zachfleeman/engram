@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(Compression)
 import Compression
+#else
+import CZlib
+#endif
 
 /// Pure-Swift ZIP archive reader & writer built on Apple's `Compression` framework
 /// (zero shelling out, zero external dependencies, strict path-traversal guards).
@@ -164,6 +168,7 @@ public enum ZipArchive {
 
     private static func rawDeflate(_ input: Data) -> Data? {
         guard !input.isEmpty else { return Data() }
+        #if canImport(Compression)
         let dstCapacity = max(input.count + 64, 1024)
         let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: dstCapacity)
         defer { dstBuffer.deallocate() }
@@ -173,10 +178,31 @@ public enum ZipArchive {
         }
         guard written > 0 else { return nil }
         return Data(bytes: dstBuffer, count: written)
+        #else
+        var stream = z_stream()
+        guard engram_deflate_init_raw(&stream) == Z_OK else { return nil }
+        defer { deflateEnd(&stream) }
+
+        let dstCapacity = max(input.count + 64, 1024)
+        var out = Data(count: dstCapacity)
+        let rc: Int32 = input.withUnsafeBytes { srcPtr in
+            out.withUnsafeMutableBytes { dstPtr in
+                stream.next_in = UnsafeMutablePointer(mutating: srcPtr.bindMemory(to: Bytef.self).baseAddress)
+                stream.avail_in = uInt(input.count)
+                stream.next_out = dstPtr.bindMemory(to: Bytef.self).baseAddress
+                stream.avail_out = uInt(dstCapacity)
+                return deflate(&stream, Z_FINISH)
+            }
+        }
+        guard rc == Z_STREAM_END else { return nil }
+        out.count = Int(stream.total_out)
+        return out
+        #endif
     }
 
     private static func rawInflate(_ input: Data, expectedSize: Int) -> Data? {
         guard !input.isEmpty else { return Data() }
+        #if canImport(Compression)
         var dstCapacity = max(expectedSize + 64, 4096)
         for _ in 0..<4 {
             let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: dstCapacity)
@@ -193,6 +219,35 @@ public enum ZipArchive {
             dstCapacity *= 4
         }
         return nil
+        #else
+        var stream = z_stream()
+        guard engram_inflate_init_raw(&stream) == Z_OK else { return nil }
+        defer { inflateEnd(&stream) }
+
+        var output = Data()
+        output.reserveCapacity(max(expectedSize, input.count * 2))
+        let chunkSize = 16_384
+        var chunk = [UInt8](repeating: 0, count: chunkSize)
+
+        let ok: Bool = input.withUnsafeBytes { srcPtr in
+            stream.next_in = UnsafeMutablePointer(mutating: srcPtr.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = uInt(input.count)
+            while true {
+                let rc: Int32 = chunk.withUnsafeMutableBytes { dstPtr in
+                    stream.next_out = dstPtr.bindMemory(to: Bytef.self).baseAddress
+                    stream.avail_out = uInt(chunkSize)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                let produced = chunkSize - Int(stream.avail_out)
+                if produced > 0 {
+                    output.append(contentsOf: chunk[0..<produced])
+                }
+                if rc == Z_STREAM_END { return true }
+                if rc != Z_OK { return false }
+            }
+        }
+        return ok ? output : nil
+        #endif
     }
 
     private static func crc32(_ data: Data) -> UInt32 {
