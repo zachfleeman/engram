@@ -62,7 +62,45 @@ EOF
 
 update-desktop-database "${APP_DIR}" 2>/dev/null || true
 
+# Install & enable lightweight systemd --user background sync timer (runs only when GUI is closed)
+SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
+if command -v systemctl >/dev/null 2>&1; then
+    mkdir -p "${SYSTEMD_USER_DIR}"
+    cat > "${SYSTEMD_USER_DIR}/engram-sync.service" <<EOF
+[Unit]
+Description=Engram Background Note Sync
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecCondition=/bin/sh -c '! pgrep -x engram-bin >/dev/null 2>&1'
+ExecStart=${BIN_DIR}/engram-cli sync
+EOF
+
+    cat > "${SYSTEMD_USER_DIR}/engram-sync.timer" <<EOF
+[Unit]
+Description=Sync Engram notes periodically when app is closed
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=2min
+RandomizedDelaySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl --user daemon-reload 2>/dev/null || true
+    systemctl --user enable --now engram-sync.timer 2>/dev/null || true
+fi
+
 echo "==> Installed:"
 echo "    App:     ${BIN_DIR}/engram"
 echo "    CLI:     ${BIN_DIR}/engram-cli"
 echo "    Desktop: ${APP_DIR}/com.zfleeman.engram.desktop"
+if [ -f "${SYSTEMD_USER_DIR}/engram-sync.timer" ]; then
+    echo "    Timer:   ${SYSTEMD_USER_DIR}/engram-sync.timer (enabled)"
+fi

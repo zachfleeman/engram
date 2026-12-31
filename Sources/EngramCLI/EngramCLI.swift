@@ -135,11 +135,13 @@ struct EngramCLIMain {
                 print("Restored \(count) notes (safety backup saved at \(safety.path))")
 
             case "sync":
-                let folder = rest.first ?? FolderSyncAdapter.defaultICloudDriveURL().path
-                let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: folder))
-                var bases: [String: SyncNoteSnapshot] = [:]
-                let report = try await adapter.sync(engine: engine, baseSnapshots: &bases)
-                print("Sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+                if let explicitFolder = rest.first {
+                    let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: explicitFolder))
+                    let report = try await adapter.syncPersisted(engine: engine)
+                    print("Sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+                } else {
+                    try await runConfiguredSync(engine: engine)
+                }
 
             default:
                 FileHandle.standardError.write(Data("Unknown command: \(command)\n".utf8))
@@ -150,6 +152,108 @@ struct EngramCLIMain {
             FileHandle.standardError.write(Data("Error: \(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    private struct CLILinuxSyncConfig: Decodable {
+        var syncMode: String?
+        var cloudKitAPIToken: String?
+        var cloudKitWebAuthToken: String?
+        var cloudKitEnvironment: CloudKitWebEnvironment?
+        var webDAVServerURL: String?
+        var webDAVUsername: String?
+        var webDAVPassword: String?
+        var webDAVEncryptionPassphrase: String?
+        var linkedVaultPath: String?
+        var folderSyncPath: String?
+    }
+
+    private static func runConfiguredSync(engine: EngramEngine) async throws {
+        #if os(Linux)
+        let configURL: URL
+        if let xdg = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
+            configURL = URL(fileURLWithPath: xdg, isDirectory: true).appendingPathComponent("engram/preferences.json")
+        } else {
+            configURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/engram/preferences.json")
+        }
+
+        guard let data = try? Data(contentsOf: configURL),
+              let cfg = try? JSONDecoder().decode(CLILinuxSyncConfig.self, from: data),
+              let mode = cfg.syncMode, mode != "none" else {
+            print("Sync is off.")
+            return
+        }
+
+        switch mode {
+        case "icloud":
+            let customToken = (cfg.cloudKitAPIToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let apiToken = customToken.isEmpty ? EngramCoreVersion.defaultCloudKitWebAPIToken : customToken
+            let webAuthToken = LinuxSecretStore.lookup(account: LinuxSecretStore.cloudKitWebAuthAccount)
+                ?? cfg.cloudKitWebAuthToken
+            guard !apiToken.isEmpty, let webAuthToken, !webAuthToken.isEmpty else {
+                print("iCloud sync not signed in.")
+                return
+            }
+            let adapter = CloudKitWebSyncAdapter(
+                config: CloudKitWebConfig(
+                    apiToken: apiToken,
+                    webAuthToken: webAuthToken,
+                    environment: cfg.cloudKitEnvironment ?? .production
+                ),
+                deviceID: "linux-engram-cli"
+            )
+            let report = try await adapter.sync(engine: engine)
+            print("iCloud sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+
+        case "webdav":
+            let url = (cfg.webDAVServerURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !url.isEmpty else {
+                print("WebDAV server URL not configured.")
+                return
+            }
+            let password = LinuxSecretStore.lookup(account: LinuxSecretStore.webDAVPasswordAccount)
+                ?? (cfg.webDAVPassword ?? "")
+            let rawPass = LinuxSecretStore.lookup(account: LinuxSecretStore.webDAVPassphraseAccount)
+                ?? (cfg.webDAVEncryptionPassphrase ?? "")
+            let pass = rawPass.trimmingCharacters(in: .whitespacesAndNewlines)
+            let adapter = WebDAVSyncAdapter(
+                config: WebDAVSyncConfig(
+                    serverURL: url,
+                    username: cfg.webDAVUsername ?? "",
+                    password: password,
+                    encryptionPassphrase: pass.isEmpty ? nil : pass
+                ),
+                deviceID: "linux-engram-cli"
+            )
+            let report = try await adapter.sync(engine: engine)
+            print("WebDAV sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+
+        case "linkedFolder":
+            guard let path = cfg.linkedVaultPath, !path.isEmpty else {
+                print("Linked folder not configured.")
+                return
+            }
+            let mirror = VaultMirrorAdapter(vaultURL: URL(fileURLWithPath: path, isDirectory: true))
+            let report = try await mirror.sync(engine: engine)
+            print("Linked folder sync complete: pulled=\(report.imported + report.updatedFromDisk) pushed=\(report.exported + report.updatedToDisk)")
+
+        case "folderSync":
+            guard let path = cfg.folderSyncPath, !path.isEmpty else {
+                print("Folder sync directory not configured.")
+                return
+            }
+            let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: path, isDirectory: true))
+            let report = try await adapter.syncPersisted(engine: engine)
+            print("Folder sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+
+        default:
+            print("Sync is off.")
+        }
+        #else
+        let folder = FolderSyncAdapter.defaultICloudDriveURL().path
+        let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: folder))
+        let report = try await adapter.syncPersisted(engine: engine)
+        print("Sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")
+        #endif
     }
 
     private static func resolveNote(_ key: String, engine: EngramEngine) async throws -> Note? {

@@ -1270,7 +1270,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
         preferences = updatedPrefs
         preferences.save()
 
-        let apiToken = updatedPrefs.cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiToken = updatedPrefs.effectiveCloudKitAPIToken
         guard !apiToken.isEmpty else {
             showToast("Enter your CloudKit Web API Token first")
             completion(false, "API token required")
@@ -1358,7 +1358,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
             case .icloud:
                 do {
                     let cfg = CloudKitWebConfig(
-                        apiToken: snapshotPrefs.cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                        apiToken: snapshotPrefs.effectiveCloudKitAPIToken,
                         webAuthToken: snapshotPrefs.cloudKitWebAuthToken,
                         environment: snapshotPrefs.cloudKitEnvironment
                     )

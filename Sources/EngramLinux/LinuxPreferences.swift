@@ -62,9 +62,13 @@ struct LinuxPreferences: Codable, Equatable {
     var sidebarWidth: Int32 = 220
     var noteListWidth: Int32 = 290
 
+    var effectiveCloudKitAPIToken: String {
+        let custom = cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? EngramCoreVersion.defaultCloudKitWebAPIToken : custom
+    }
+
     var hasICloudCredentials: Bool {
-        !cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !(cloudKitWebAuthToken ?? "").isEmpty
+        !effectiveCloudKitAPIToken.isEmpty && !(cloudKitWebAuthToken ?? "").isEmpty
     }
 
     var hasWebDAVURL: Bool {
@@ -188,9 +192,43 @@ struct LinuxPreferences: Codable, Equatable {
 
     static func load() -> LinuxPreferences {
         let url = configFileURL()
-        guard let data = try? Data(contentsOf: url),
-              let prefs = try? JSONDecoder().decode(LinuxPreferences.self, from: data) else {
-            return LinuxPreferences()
+        var prefs: LinuxPreferences
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(LinuxPreferences.self, from: data) {
+            prefs = decoded
+        } else {
+            prefs = LinuxPreferences()
+        }
+
+        // Hydrate credentials from the Linux Secret Service (GNOME Keyring / KWallet) when present,
+        // and auto-migrate any legacy plaintext tokens out of preferences.json into the keyring.
+        var migrated = false
+        if let kToken = LinuxSecretStore.lookup(account: LinuxSecretStore.cloudKitWebAuthAccount) {
+            prefs.cloudKitWebAuthToken = kToken
+        } else if let plainToken = prefs.cloudKitWebAuthToken, !plainToken.isEmpty {
+            if LinuxSecretStore.store(account: LinuxSecretStore.cloudKitWebAuthAccount, label: "Engram iCloud Session", secret: plainToken) {
+                migrated = true
+            }
+        }
+
+        if let kPass = LinuxSecretStore.lookup(account: LinuxSecretStore.webDAVPasswordAccount) {
+            prefs.webDAVPassword = kPass
+        } else if !prefs.webDAVPassword.isEmpty {
+            if LinuxSecretStore.store(account: LinuxSecretStore.webDAVPasswordAccount, label: "Engram WebDAV Password", secret: prefs.webDAVPassword) {
+                migrated = true
+            }
+        }
+
+        if let kPhrase = LinuxSecretStore.lookup(account: LinuxSecretStore.webDAVPassphraseAccount) {
+            prefs.webDAVEncryptionPassphrase = kPhrase
+        } else if !prefs.webDAVEncryptionPassphrase.isEmpty {
+            if LinuxSecretStore.store(account: LinuxSecretStore.webDAVPassphraseAccount, label: "Engram WebDAV Encryption Passphrase", secret: prefs.webDAVEncryptionPassphrase) {
+                migrated = true
+            }
+        }
+
+        if migrated {
+            prefs.save()
         }
         return prefs
     }
@@ -199,9 +237,37 @@ struct LinuxPreferences: Codable, Equatable {
         let url = Self.configFileURL()
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // Persist sensitive tokens/passwords in the Linux system keyring whenever available,
+        // avoiding plaintext secrets on disk in preferences.json.
+        var diskCopy = self
+        if let token = cloudKitWebAuthToken, !token.isEmpty {
+            if LinuxSecretStore.store(account: LinuxSecretStore.cloudKitWebAuthAccount, label: "Engram iCloud Session", secret: token) {
+                diskCopy.cloudKitWebAuthToken = nil
+            }
+        } else {
+            LinuxSecretStore.clear(account: LinuxSecretStore.cloudKitWebAuthAccount)
+        }
+
+        if !webDAVPassword.isEmpty {
+            if LinuxSecretStore.store(account: LinuxSecretStore.webDAVPasswordAccount, label: "Engram WebDAV Password", secret: webDAVPassword) {
+                diskCopy.webDAVPassword = ""
+            }
+        } else {
+            LinuxSecretStore.clear(account: LinuxSecretStore.webDAVPasswordAccount)
+        }
+
+        if !webDAVEncryptionPassphrase.isEmpty {
+            if LinuxSecretStore.store(account: LinuxSecretStore.webDAVPassphraseAccount, label: "Engram WebDAV Encryption Passphrase", secret: webDAVEncryptionPassphrase) {
+                diskCopy.webDAVEncryptionPassphrase = ""
+            }
+        } else {
+            LinuxSecretStore.clear(account: LinuxSecretStore.webDAVPassphraseAccount)
+        }
+
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(self) {
+        if let data = try? encoder.encode(diskCopy) {
             try? data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }

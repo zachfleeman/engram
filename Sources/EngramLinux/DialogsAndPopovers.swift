@@ -279,6 +279,19 @@ enum EngramDialogs {
             adw_combo_row_set_selected(engram_as_adw_combo_row(modeRow), guint(idx))
         }
         adw_preferences_group_add(engram_as_adw_preferences_group(modeGroup), modeRow)
+
+        let bgSyncRow = adw_switch_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(bgSyncRow), "Background Sync")
+        adw_action_row_set_subtitle(engram_as_adw_action_row(bgSyncRow), "Keep notes synced even when Engram is closed")
+        let hasSystemdTimer = LinuxSecretStore.isSystemdUserAvailable()
+        if hasSystemdTimer {
+            adw_switch_row_set_active(engram_as_adw_switch_row(bgSyncRow), LinuxSecretStore.isBackgroundSyncTimerEnabled() ? 1 : 0)
+            connectNotify(bgSyncRow, property: "active") {
+                let enabled = adw_switch_row_get_active(engram_as_adw_switch_row(bgSyncRow)) != 0
+                _ = LinuxSecretStore.setBackgroundSyncTimer(enabled: enabled)
+            }
+            adw_preferences_group_add(engram_as_adw_preferences_group(modeGroup), bgSyncRow)
+        }
         adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(modeGroup))
 
         // --- Backend 1: Direct iCloud (CloudKit Web Services) ---
@@ -305,8 +318,12 @@ enum EngramDialogs {
         }
         adw_action_row_add_suffix(engram_as_adw_action_row(icloudAccountRow), icloudAuthBtn)
 
+        let hasBuiltInToken = !EngramCoreVersion.defaultCloudKitWebAPIToken.isEmpty
         let apiTokenRow = adw_password_entry_row_new()!
-        adw_preferences_row_set_title(engram_as_adw_preferences_row(apiTokenRow), "CloudKit Web API Token")
+        adw_preferences_row_set_title(
+            engram_as_adw_preferences_row(apiTokenRow),
+            hasBuiltInToken ? "Custom CloudKit API Token (optional)" : "CloudKit Web API Token"
+        )
         if !prefs.cloudKitAPIToken.isEmpty {
             gtk_editable_set_text(engram_as_editable(apiTokenRow), prefs.cloudKitAPIToken)
         }
@@ -321,9 +338,21 @@ enum EngramDialogs {
             adw_combo_row_set_selected(engram_as_adw_combo_row(envRow), guint(idx))
         }
 
+        let advancedRow = adw_expander_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(advancedRow), "Advanced")
+        adw_expander_row_set_subtitle(
+            engram_as_adw_expander_row(advancedRow),
+            hasBuiltInToken ? "Custom CloudKit container token &amp; environment" : "CloudKit environment"
+        )
+
         adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), icloudAccountRow)
-        adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), apiTokenRow)
-        adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), envRow)
+        if hasBuiltInToken {
+            adw_expander_row_add_row(engram_as_adw_expander_row(advancedRow), apiTokenRow)
+        } else {
+            adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), apiTokenRow)
+        }
+        adw_expander_row_add_row(engram_as_adw_expander_row(advancedRow), envRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), advancedRow)
         adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(icloudGroup))
 
         // --- Backend 2: WebDAV (Nextcloud / Self-Hosted + optional E2EE) ---
@@ -417,6 +446,9 @@ enum EngramDialogs {
             gtk_widget_set_visible(webdavGroup, prefs.syncMode == .webdav ? 1 : 0)
             gtk_widget_set_visible(linkedFolderGroup, prefs.syncMode == .linkedFolder ? 1 : 0)
             gtk_widget_set_visible(folderSyncGroup, prefs.syncMode == .folderSync ? 1 : 0)
+            if hasSystemdTimer {
+                gtk_widget_set_visible(bgSyncRow, prefs.syncMode != .none ? 1 : 0)
+            }
 
             let headline: String
             let subtitle: String

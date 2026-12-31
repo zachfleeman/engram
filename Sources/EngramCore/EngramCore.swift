@@ -5,4 +5,7 @@ public enum EngramCoreVersion {
     public static let bundleIdentifier = "com.zfleeman.engram"
     public static let cloudKitContainerIdentifier = "iCloud.com.zfleeman.engram"
     public static let appGroupIdentifier = "52D8QSC59S.com.zfleeman.engram"
+    /// Public CloudKit Web Services API token for `iCloud.com.zfleeman.engram` (grants no data access;
+    /// identifies the container so Linux/Android users can sign in with their own Apple ID in one click).
+    public static let defaultCloudKitWebAPIToken = ""
 }

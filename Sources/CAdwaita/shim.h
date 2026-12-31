@@ -54,6 +54,7 @@ static inline AdwPreferencesPage *engram_as_adw_preferences_page(void *p) { retu
 static inline AdwPreferencesGroup *engram_as_adw_preferences_group(void *p) { return ADW_PREFERENCES_GROUP(p); }
 static inline AdwPreferencesRow *engram_as_adw_preferences_row(void *p) { return ADW_PREFERENCES_ROW(p); }
 static inline AdwActionRow *engram_as_adw_action_row(void *p) { return ADW_ACTION_ROW(p); }
+static inline AdwExpanderRow *engram_as_adw_expander_row(void *p) { return ADW_EXPANDER_ROW(p); }
 static inline AdwComboRow *engram_as_adw_combo_row(void *p) { return ADW_COMBO_ROW(p); }
 static inline AdwSwitchRow *engram_as_adw_switch_row(void *p) { return ADW_SWITCH_ROW(p); }
 static inline AdwSpinRow *engram_as_adw_spin_row(void *p) { return ADW_SPIN_ROW(p); }
