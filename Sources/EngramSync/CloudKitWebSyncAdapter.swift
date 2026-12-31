@@ -207,9 +207,10 @@ public actor CloudKitWebSyncAdapter {
         // 1. Pull incremental changes from EngramZone
         let currentSyncToken = (try? String(contentsOf: syncTokenURL, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let isInitialPull = (currentSyncToken == nil || currentSyncToken!.isEmpty)
         let pullResult = try await pullZoneChanges(
             engine: engine,
-            initialSyncToken: (currentSyncToken?.isEmpty == false) ? currentSyncToken : nil,
+            initialSyncToken: isInitialPull ? nil : currentSyncToken,
             changeTags: &changeTags
         )
         report.pulled = pullResult.pulled
@@ -220,6 +221,16 @@ public actor CloudKitWebSyncAdapter {
 
         if let nextToken = pullResult.nextSyncToken, !nextToken.isEmpty {
             try? Data(nextToken.utf8).write(to: syncTokenURL, options: [.atomic])
+        }
+
+        // On first sync with a non-empty iCloud library, prune untouched locally seeded starter notes
+        // so fresh installs don't create duplicate Welcome / Shortcuts notes locally or in iCloud.
+        if isInitialPull && !pullResult.remoteNoteIDs.isEmpty {
+            let localExisting = try await loadAllLocalNotes(engine: engine)
+            for note in localExisting where !pullResult.remoteNoteIDs.contains(note.id) && Self.isUntouchedStarterNote(note) {
+                try? await engine.writer.permanentlyDeleteNote(id: note.id)
+                engine.emit(.noteDeleted(note.id))
+            }
         }
 
         // 2. Push local modified notes (diffed against sync_base)
@@ -272,17 +283,12 @@ public actor CloudKitWebSyncAdapter {
             }
         }
 
-        // 3. Push local vault keys via cross-platform ENAttachment companion records
+        // 3. Push local vault keys directly as ENVaultKey records (matching Apple CloudKitSyncAdapter)
         let localKeys = (try? await engine.reader.listVaultKeys()) ?? []
         for key in localKeys {
-            let recName = "blob:vaultkey-\(key.keyID.lowercased())"
-            if changeTags[recName] == nil, let payload = try? JSONEncoder().encode(key) {
-                if let tag = try await pushAttachmentBlob(
-                    blobHash: "vaultkey-\(key.keyID.lowercased())",
-                    data: payload,
-                    mimeType: Self.vaultKeyAttachmentMimeType,
-                    encrypted: false
-                ) {
+            let recName = "vk:\(key.keyID)"
+            if changeTags[recName] == nil {
+                if let tag = try await pushVaultKey(key, changeTag: changeTags[recName]) {
                     changeTags[recName] = tag
                     report.vaultKeysSynced += 1
                 }
@@ -321,12 +327,13 @@ public actor CloudKitWebSyncAdapter {
         engine: EngramEngine,
         initialSyncToken: String?,
         changeTags: inout [String: String]
-    ) async throws -> (pulled: Int, conflictsCreated: Int, tagsSynced: Int, blobsSynced: Int, vaultKeysSynced: Int, nextSyncToken: String?) {
+    ) async throws -> (pulled: Int, conflictsCreated: Int, tagsSynced: Int, blobsSynced: Int, vaultKeysSynced: Int, remoteNoteIDs: Set<String>, nextSyncToken: String?) {
         var pulled = 0
         var conflicts = 0
         var tagsSynced = 0
         var blobsSynced = 0
         var vaultKeysSynced = 0
+        var remoteNoteIDs = Set<String>()
         var syncToken = initialSyncToken
         var moreComing = true
         var safetyPages = 0
@@ -379,6 +386,7 @@ public actor CloudKitWebSyncAdapter {
 
                 switch recordType {
                 case "ENNote":
+                    remoteNoteIDs.insert(recordName)
                     if let remoteSnap = try await decodeWebNote(recordName: recordName, fields: fields) {
                         let base = baseSnapshots[remoteSnap.id]
                         let localNote = try? await engine.reader.fetchNote(id: remoteSnap.id)
@@ -434,6 +442,29 @@ public actor CloudKitWebSyncAdapter {
                         }
                     }
 
+                case "ENVaultKey":
+                    let fallbackID = recordName.hasPrefix("vk:") ? String(recordName.dropFirst(3)) : recordName
+                    let keyID = stringField("keyID", in: fields) ?? fallbackID
+                    if !keyID.isEmpty,
+                       let saltB64 = stringField("salt", in: fields), let salt = Data(base64Encoded: saltB64), !salt.isEmpty,
+                       let kdfParams = stringField("kdfParams", in: fields), !kdfParams.isEmpty,
+                       let wrappedB64 = stringField("wrappedKey", in: fields), let wrappedKey = Data(base64Encoded: wrappedB64), !wrappedKey.isEmpty,
+                       let verifierB64 = stringField("verifier", in: fields), let verifier = Data(base64Encoded: verifierB64), !verifier.isEmpty {
+                        let keyRec = VaultKeyRecord(
+                            keyID: keyID,
+                            isActive: (intField("isActive", in: fields) ?? 1) != 0,
+                            salt: salt,
+                            kdfParams: kdfParams,
+                            wrappedKey: wrappedKey,
+                            verifier: verifier,
+                            hint: stringField("hint", in: fields),
+                            createdAt: intField("createdAt", in: fields) ?? Note.nowMs(),
+                            modifiedAt: intField("modifiedAt", in: fields) ?? Note.nowMs()
+                        )
+                        try? await engine.writer.saveVaultKey(keyRec)
+                        vaultKeysSynced += 1
+                    }
+
                 case "ENTag":
                     if let path = stringField("path", in: fields), !path.isEmpty {
                         let displayPath = stringField("displayPath", in: fields) ?? path
@@ -475,7 +506,33 @@ public actor CloudKitWebSyncAdapter {
             }
         }
 
-        return (pulled, conflicts, tagsSynced, blobsSynced, vaultKeysSynced, syncToken)
+        return (pulled, conflicts, tagsSynced, blobsSynced, vaultKeysSynced, remoteNoteIDs, syncToken)
+    }
+
+    private static let starterNoteIDs: Set<String> = [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+    ]
+
+    private static func isUntouchedStarterNote(_ note: Note) -> Bool {
+        guard !note.locked else { return false }
+        if starterNoteIDs.contains(note.id) && note.modifiedAt == note.createdAt {
+            return true
+        }
+        if note.body.contains("#getting-started #guides/welcome")
+            && note.body.contains("Install Engram on Linux") {
+            return true
+        }
+        if note.body.contains("#getting-started #guides/shortcuts")
+            && note.body.contains("Back to [[Welcome to Engram]].") {
+            return true
+        }
+        if note.title == "Welcome"
+            && note.body.contains("Notes are Markdown. The syntax hides until your cursor is on it:")
+            && note.modifiedAt == note.createdAt {
+            return true
+        }
+        return false
     }
 
     private func decodeWebNote(recordName: String, fields: [String: [String: Any]]) async throws -> SyncNoteSnapshot? {
@@ -539,18 +596,8 @@ public actor CloudKitWebSyncAdapter {
     }
 
     private func pushNote(_ snap: SyncNoteSnapshot, changeTag: String?) async throws -> String? {
-        let fieldName = snap.locked ? "cipherAsset" : "bodyAsset"
-        let payloadData: Data
-        if snap.locked {
-            guard let c = snap.cipher else { return nil }
-            payloadData = c
-        } else {
-            payloadData = Data(snap.body.utf8)
-        }
-
-        let assetReceipt = try await uploadAsset(recordType: "ENNote", fieldName: fieldName, data: payloadData)
-
         var fields: [String: Any] = [
+            "title": ["value": snap.title],
             "locked": ["value": snap.locked ? 1 : 0],
             "createdAt": ["value": snap.createdAt],
             "modifiedAt": ["value": snap.modifiedAt],
@@ -560,11 +607,29 @@ public actor CloudKitWebSyncAdapter {
             "deleted": ["value": snap.deleted ? 1 : 0],
             "readOnly": ["value": snap.readOnly ? 1 : 0],
             "deviceID": ["value": snap.lastEditorDeviceID],
-            fieldName: ["value": assetReceipt],
         ]
-        if let keyID = snap.keyID, snap.locked {
-            fields["keyID"] = ["value": keyID]
+
+        if snap.locked {
+            guard let cipher = snap.cipher else { return nil }
+            if let keyID = snap.keyID {
+                fields["keyID"] = ["value": keyID]
+            }
+            if cipher.count > 450_000 {
+                let assetReceipt = try await uploadAsset(recordType: "ENNote", fieldName: "cipherAsset", data: cipher)
+                fields["cipherAsset"] = ["value": assetReceipt]
+            } else {
+                fields["cipher"] = ["value": cipher.base64EncodedString()]
+            }
+        } else {
+            let bodyData = Data(snap.body.utf8)
+            if bodyData.count > 450_000 {
+                let assetReceipt = try await uploadAsset(recordType: "ENNote", fieldName: "bodyAsset", data: bodyData)
+                fields["bodyAsset"] = ["value": assetReceipt]
+            } else {
+                fields["body"] = ["value": snap.body]
+            }
         }
+
         if let conflictOf = snap.conflictOf {
             fields["conflictOf"] = ["value": conflictOf]
         }
@@ -582,40 +647,30 @@ public actor CloudKitWebSyncAdapter {
             recordObj["recordChangeTag"] = changeTag
         }
 
-        let initialOp = (changeTag == nil) ? "create" : "update"
-        let body: [String: Any] = [
-            "zoneID": ["zoneName": Self.zoneName],
-            "operations": [[
-                "operationType": initialOp,
-                "record": recordObj,
-            ]]
-        ]
+        return try await upsertRecord(recordObj, hasChangeTag: changeTag != nil)
+    }
 
-        let resp = try await postJSON("records/modify", body: body)
-        if let records = resp["records"] as? [[String: Any]], let first = records.first {
-            if let serverErr = first["serverErrorCode"] as? String {
-                if serverErr == "CONFLICT" || serverErr == "RECORD_EXISTS" {
-                    recordObj.removeValue(forKey: "recordChangeTag")
-                    let retryBody: [String: Any] = [
-                        "zoneID": ["zoneName": Self.zoneName],
-                        "operations": [["operationType": "forceUpdate", "record": recordObj]]
-                    ]
-                    let retryResp = try await postJSON("records/modify", body: retryBody)
-                    return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
-                } else if serverErr == "NOT_FOUND" {
-                    recordObj.removeValue(forKey: "recordChangeTag")
-                    let retryBody: [String: Any] = [
-                        "zoneID": ["zoneName": Self.zoneName],
-                        "operations": [["operationType": "create", "record": recordObj]]
-                    ]
-                    let retryResp = try await postJSON("records/modify", body: retryBody)
-                    return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
-                }
-                throw CloudKitWebError.httpError(statusCode: 400, message: serverErr)
-            }
-            return first["recordChangeTag"] as? String
+    private func pushVaultKey(_ key: VaultKeyRecord, changeTag: String?) async throws -> String? {
+        var fields: [String: Any] = [
+            "keyID": ["value": key.keyID],
+            "isActive": ["value": key.isActive ? 1 : 0],
+            "salt": ["value": key.salt.base64EncodedString()],
+            "kdfParams": ["value": key.kdfParams],
+            "wrappedKey": ["value": key.wrappedKey.base64EncodedString()],
+            "verifier": ["value": key.verifier.base64EncodedString()],
+            "createdAt": ["value": key.createdAt],
+            "modifiedAt": ["value": key.modifiedAt],
+        ]
+        if let hint = key.hint, !hint.isEmpty {
+            fields["hint"] = ["value": hint]
         }
-        return nil
+        var recordObj: [String: Any] = [
+            "recordType": "ENVaultKey",
+            "recordName": "vk:\(key.keyID)",
+            "fields": fields,
+        ]
+        if let changeTag { recordObj["recordChangeTag"] = changeTag }
+        return try await upsertRecord(recordObj, hasChangeTag: changeTag != nil)
     }
 
     private func pushTag(_ tag: TagInfo, changeTag: String?) async throws -> String? {
@@ -670,16 +725,31 @@ public actor CloudKitWebSyncAdapter {
                     "zoneID": ["zoneName": Self.zoneName],
                     "operations": [["operationType": "forceUpdate", "record": mutableRecord]]
                 ])
-                return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
+                if let rFirst = (retryResp["records"] as? [[String: Any]])?.first {
+                    if let rErr = rFirst["serverErrorCode"] as? String {
+                        let rReason = (rFirst["reason"] as? String).map { "\(rErr): \($0)" } ?? rErr
+                        throw CloudKitWebError.httpError(statusCode: 400, message: rReason)
+                    }
+                    return rFirst["recordChangeTag"] as? String
+                }
+                return nil
             } else if serverErr == "NOT_FOUND" {
                 mutableRecord.removeValue(forKey: "recordChangeTag")
                 let retryResp = try await postJSON("records/modify", body: [
                     "zoneID": ["zoneName": Self.zoneName],
                     "operations": [["operationType": "create", "record": mutableRecord]]
                 ])
-                return (retryResp["records"] as? [[String: Any]])?.first?["recordChangeTag"] as? String
+                if let rFirst = (retryResp["records"] as? [[String: Any]])?.first {
+                    if let rErr = rFirst["serverErrorCode"] as? String {
+                        let rReason = (rFirst["reason"] as? String).map { "\(rErr): \($0)" } ?? rErr
+                        throw CloudKitWebError.httpError(statusCode: 400, message: rReason)
+                    }
+                    return rFirst["recordChangeTag"] as? String
+                }
+                return nil
             }
-            throw CloudKitWebError.httpError(statusCode: 400, message: serverErr)
+            let reason = (first["reason"] as? String).map { "\(serverErr): \($0)" } ?? serverErr
+            throw CloudKitWebError.httpError(statusCode: 400, message: reason)
         }
         return first["recordChangeTag"] as? String
     }

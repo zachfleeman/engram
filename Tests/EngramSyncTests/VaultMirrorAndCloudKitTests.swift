@@ -952,7 +952,7 @@ struct VaultMirrorAndCloudKitTests {
         let reopened = try VaultCrypto.openNotePayload(decodedLarge!.cipher!, using: dataKey)
         #expect(reopened.body == largeBody)
 
-        // Small locked note (<= 450 KB) populates both inline encryptedValues["cipher"] AND cipherAsset for cross-platform CloudKit Web Services
+        // Small locked note (<= 450 KB) stays inline in encryptedValues["cipher"] without overflowing to cipherAsset
         let smallCipher = try VaultCrypto.sealNotePayload(SealedNotePayload(body: "# Tiny Secret"), using: dataKey)
         #expect(smallCipher.count <= 450_000)
         let smallSnap = SyncNoteSnapshot(
@@ -968,7 +968,7 @@ struct VaultMirrorAndCloudKitTests {
             recordID: CloudKitSyncAdapter.noteRecordID(noteID: smallSnap.id)
         )
         try adapter.encodeNote(smallSnap, into: smallRecord)
-        #expect(smallRecord["cipherAsset"] as? CKAsset != nil)
+        #expect(smallRecord["cipherAsset"] == nil)
         #expect(smallRecord.encryptedValues["cipher"] as? Data == smallCipher)
         let decodedSmall = CloudKitSyncAdapter.decodeNote(from: smallRecord)
         #expect(decodedSmall?.cipher == smallCipher)

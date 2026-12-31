@@ -349,10 +349,8 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
                 .saveZone(CKRecordZone(zoneID: Self.zoneID))
             ])
 
-            let crossPlatformBackfillFlag = engine.dataDirectory.appendingPathComponent("cloudkit_crossplatform_v1.flag")
-            if savedState == nil || !FileManager.default.fileExists(atPath: crossPlatformBackfillFlag.path) {
+            if savedState == nil {
                 await enqueueAllLocalRecords(into: syncEngine)
-                try? Data("1".utf8).write(to: crossPlatformBackfillFlag, options: [.atomic])
             }
 
             startNetworkRecoveryMonitor()
@@ -398,7 +396,6 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
         if let keys = try? await engine.reader.listVaultKeys() {
             for key in keys {
                 pendingChanges.append(.saveRecord(Self.vaultKeyRecordID(keyID: key.keyID)))
-                pendingChanges.append(.saveRecord(Self.attachmentRecordID(blobHash: "vaultkey-\(key.keyID.lowercased())")))
             }
         }
 
@@ -453,11 +450,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     public func enqueueVaultKeySave(keyID: String) {
         guard let ckSyncEngine, !keyID.isEmpty else { return }
         let recordID = Self.vaultKeyRecordID(keyID: keyID)
-        let companionID = Self.attachmentRecordID(blobHash: "vaultkey-\(keyID)")
-        ckSyncEngine.state.add(pendingRecordZoneChanges: [
-            .saveRecord(recordID),
-            .saveRecord(companionID)
-        ])
+        ckSyncEngine.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
         scheduleFastSend()
     }
 
@@ -581,17 +574,16 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             record["keyID"] = snap.keyID as NSString?
             record.encryptedValues["body"] = nil
             record["bodyAsset"] = nil
-            // Always attach `cipherAsset` so cross-platform CloudKit Web Services (Linux/Android)
-            // can read/write ChaCha20-Poly1305 locked notes alongside Apple CKSyncEngine.
-            try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
-            let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).cipher.bin")
-            try cipher.write(to: tmp, options: [.atomic])
-            lock.withLock { tempAssetFiles.append(tmp) }
-            record["cipherAsset"] = CKAsset(fileURL: tmp)
             record["cipher"] = nil
             if cipher.count > 450_000 {
+                try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
+                let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).cipher.bin")
+                try cipher.write(to: tmp, options: [.atomic])
+                lock.withLock { tempAssetFiles.append(tmp) }
+                record["cipherAsset"] = CKAsset(fileURL: tmp)
                 record.encryptedValues["cipher"] = nil
             } else {
+                record["cipherAsset"] = nil
                 record.encryptedValues["cipher"] = cipher as NSData
             }
         } else {
@@ -601,16 +593,15 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             record["cipherAsset"] = nil
             record["keyID"] = nil
             let bodyData = Data(snap.body.utf8)
-            // Always populate `bodyAsset` so Linux/Android CloudKit Web Services can sync
-            // directly with the exact same `ENNote` record without schema changes.
-            try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
-            let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).bin")
-            try bodyData.write(to: tmp, options: [.atomic])
-            lock.withLock { tempAssetFiles.append(tmp) }
-            record["bodyAsset"] = CKAsset(fileURL: tmp)
             if bodyData.count > 450_000 {
+                try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
+                let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).bin")
+                try bodyData.write(to: tmp, options: [.atomic])
+                lock.withLock { tempAssetFiles.append(tmp) }
+                record["bodyAsset"] = CKAsset(fileURL: tmp)
                 record.encryptedValues["body"] = nil
             } else {
+                record["bodyAsset"] = nil
                 record.encryptedValues["body"] = snap.body as NSString
             }
         }

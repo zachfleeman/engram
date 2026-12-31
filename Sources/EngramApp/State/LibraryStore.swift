@@ -1928,7 +1928,8 @@ public final class LibraryStore {
     }
 
     private func seedWelcomeNotes() async throws {
-        _ = try await engine.createNote(
+        _ = try await engine.writer.createNote(
+            id: "00000000-0000-4000-8000-000000000001",
             body: """
             # Welcome
 

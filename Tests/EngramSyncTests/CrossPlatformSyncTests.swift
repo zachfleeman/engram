@@ -279,6 +279,42 @@ struct CrossPlatformSyncTests {
         #expect(opened.body.contains("Zero knowledge payload."))
     }
 
+    @Test func cloudKitWebInitialSyncPrunesUntouchedStarterNotesWithoutDuplicating() async throws {
+        let (engineA, dirA) = try makeTempEngine("ckweb-dedup-a")
+        let (engineB, dirB) = try makeTempEngine("ckweb-dedup-b")
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let server = MockCloudKitWebServer()
+        let config = CloudKitWebConfig(apiToken: "tok", webAuthToken: "valid+session/abc==")
+        let adapterA = CloudKitWebSyncAdapter(config: config, http: server, deviceID: "mac")
+        let adapterB = CloudKitWebSyncAdapter(config: config, http: server, deviceID: "linux")
+
+        // Device A already has a note in iCloud
+        let remoteWelcome = try await engineA.createNote(body: "# Welcome to Engram\n\nExisting cloud note.")
+        _ = try await adapterA.sync(engine: engineA)
+
+        // Device B seeded fresh local starter notes before user signed into iCloud
+        _ = try await engineB.writer.createNote(
+            id: "00000000-0000-4000-8000-000000000001",
+            body: "# Welcome to Engram\n\nInstall Engram on Linux\n\n#getting-started #guides/welcome"
+        )
+        _ = try await engineB.writer.createNote(
+            id: "00000000-0000-4000-8000-000000000002",
+            body: "# Keyboard Shortcuts\n\nBack to [[Welcome to Engram]].\n\n#getting-started #guides/shortcuts"
+        )
+
+        let repB = try await adapterB.sync(engine: engineB)
+        #expect(repB.pulled == 1)
+        #expect(repB.pushed == 0)
+
+        let notesOnB = try await engineB.reader.listNotes(section: .notes)
+        #expect(notesOnB.count == 1)
+        #expect(notesOnB.first?.id == remoteWelcome.id)
+    }
+
     @Test func webDAVEndToEndEncryptedTwoDeviceSyncAndWrongPassphraseRejection() async throws {
         let (engineA, dirA) = try makeTempEngine("dav-a")
         let (engineB, dirB) = try makeTempEngine("dav-b")

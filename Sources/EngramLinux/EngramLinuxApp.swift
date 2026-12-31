@@ -520,8 +520,8 @@ final class EngramLinuxApplication: @unchecked Sendable {
         #getting-started #guides/shortcuts
         """
 
-        _ = try await engine.createNote(body: shortcutsBody)
-        return try await engine.createNote(body: welcomeBody, pinned: true)
+        _ = try await engine.writer.createNote(id: "00000000-0000-4000-8000-000000000002", body: shortcutsBody)
+        return try await engine.writer.createNote(id: "00000000-0000-4000-8000-000000000001", body: welcomeBody, pinned: true)
     }
 
     private func refreshLibrary(selectNoteID preferredID: String?, focusEditor: Bool = false) {
