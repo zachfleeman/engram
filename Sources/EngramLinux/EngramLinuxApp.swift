@@ -39,7 +39,11 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private var vaultHint: String? = nil
     private var lastSyncSummary: String = ""
     private var isSyncRunning: Bool = false
+    private var lastSyncDate: Date = .distantPast
     private var syncPollTimerID: guint = 0
+    private var debouncedSyncTimerID: guint = 0
+    private var lastInteractionDate: Date = Date()
+    private var autoLockTimerID: guint = 0
     private var navHistory: [String] = []
     private var navIndex: Int = -1
     private var isNavigatingHistory = false
@@ -137,11 +141,25 @@ final class EngramLinuxApplication: @unchecked Sendable {
             self?.persistGeometry()
         }
 
+        // Pull latest changes when returning focus to the window (matching macOS/iOS)
+        connectNotify(window, property: "is-active") { [weak self] in
+            guard let self else { return }
+            if gtk_window_is_active(engram_as_window(self.window)) != 0 {
+                self.lastInteractionDate = Date()
+                if self.preferences.isActiveSyncConfigured,
+                   !self.isSyncRunning,
+                   Date().timeIntervalSince(self.lastSyncDate) >= 15 {
+                    self.runSyncNow(showToast: false)
+                }
+            }
+        }
+
         wireCallbacks()
         registerActionsAndShortcuts()
         applyThemeAndAppearance()
         startSystemThemeWatcher()
         scheduleNextBackgroundSync()
+        scheduleNextAutoLockCheck()
         applyLayoutMode(preferences.layoutMode)
         noteList.configure(
             density: preferences.listDensity,
@@ -187,10 +205,42 @@ final class EngramLinuxApplication: @unchecked Sendable {
         syncPollTimerID = scheduleGTKTimeout(ms: 60_000) { [weak self] in
             guard let self else { return }
             self.syncPollTimerID = 0
-            if self.preferences.hasAnySyncConfigured && !self.isSyncRunning {
+            if self.preferences.isActiveSyncConfigured && !self.isSyncRunning {
                 self.runSyncNow(showToast: false)
             }
             self.scheduleNextBackgroundSync()
+        }
+    }
+
+    private func scheduleNextAutoLockCheck() {
+        autoLockTimerID = scheduleGTKTimeout(ms: 30_000) { [weak self] in
+            guard let self else { return }
+            self.autoLockTimerID = 0
+            let mins = self.preferences.autoLockMinutes
+            if mins > 0 && !self.unlockedKeyring.isEmpty && Date().timeIntervalSince(self.lastInteractionDate) >= Double(mins * 60) {
+                self.unlockedKeyring.removeAll()
+                self.unlockedBodies.removeAll()
+                if let cur = self.activeNote, cur.locked {
+                    self.editor.showLockedState(noteID: cur.id, hint: self.vaultHint)
+                }
+            }
+            self.scheduleNextAutoLockCheck()
+        }
+    }
+
+    private func scheduleDebouncedSync() {
+        lastInteractionDate = Date()
+        guard preferences.isActiveSyncConfigured else { return }
+        if debouncedSyncTimerID != 0 {
+            g_source_remove(debouncedSyncTimerID)
+            debouncedSyncTimerID = 0
+        }
+        debouncedSyncTimerID = scheduleGTKTimeout(ms: 2_500) { [weak self] in
+            guard let self else { return }
+            self.debouncedSyncTimerID = 0
+            if self.preferences.isActiveSyncConfigured && !self.isSyncRunning {
+                self.runSyncNow(showToast: false)
+            }
         }
     }
 
@@ -391,7 +441,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     self.hasConfiguredVault = !keys.isEmpty
                     self.vaultHint = keys.first(where: { $0.isActive })?.hint ?? keys.first?.hint
                     self.refreshLibrary(selectNoteID: finalInitialNoteID)
-                    if self.preferences.hasAnySyncConfigured {
+                    if self.preferences.isActiveSyncConfigured {
                         self.runSyncNow(showToast: false)
                     }
                 }
@@ -623,6 +673,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                         self.activeSection = .notes
                     }
                     self.refreshLibrary(selectNoteID: note.id, focusEditor: true)
+                    self.scheduleDebouncedSync()
                 }
             } catch {
                 onGTKMain { [weak self = self] in
@@ -649,6 +700,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                         guard let self else { return }
                         if self.activeNote?.id == id { self.activeNote = updated }
                         self.refreshSidebarAndListKeepingEditor()
+                        self.scheduleDebouncedSync()
                     }
                 } else {
                     if let res = try await eng.updateNoteBody(id: id, body: body) {
@@ -656,6 +708,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                             guard let self else { return }
                             if self.activeNote?.id == id { self.activeNote = res.note }
                             self.refreshSidebarAndListKeepingEditor()
+                            self.scheduleDebouncedSync()
                         }
                     }
                 }
@@ -742,6 +795,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                         self.editor.updatePinned(!note.pinned)
                     }
                     self.refreshSidebarAndListKeepingEditor()
+                    self.scheduleDebouncedSync()
                 }
             }
 
@@ -757,6 +811,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                         self.openNote(id: noteID, focusEditor: false)
                     }
                     self.showToast(next ? "Note set to Read-Only" : "Note is now Editable")
+                    self.scheduleDebouncedSync()
                 }
             }
 
@@ -767,6 +822,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     onGTKMain { [weak self = self] in
                         self?.refreshLibrary(selectNoteID: dup.id, focusEditor: true)
                         self?.showToast("Duplicated note")
+                        self?.scheduleDebouncedSync()
                     }
                 }
             }
@@ -778,6 +834,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 onGTKMain { [weak self = self] in
                     self?.refreshLibrary(selectNoteID: nil)
                     self?.showToast(note.archived ? "Unarchived note" : "Archived note")
+                    self?.scheduleDebouncedSync()
                 }
             }
 
@@ -787,6 +844,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 onGTKMain { [weak self = self] in
                     self?.refreshLibrary(selectNoteID: nil)
                     self?.showToast("Moved to Trash")
+                    self?.scheduleDebouncedSync()
                 }
             }
 
@@ -796,6 +854,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 onGTKMain { [weak self = self] in
                     self?.refreshLibrary(selectNoteID: nil)
                     self?.showToast("Restored note")
+                    self?.scheduleDebouncedSync()
                 }
             }
 
@@ -812,6 +871,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     onGTKMain { [weak app = app] in
                         app?.refreshLibrary(selectNoteID: nil)
                         app?.showToast("Deleted permanently")
+                        app?.scheduleDebouncedSync()
                     }
                 }
             }
@@ -834,6 +894,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 try? await eng.writer.setTagPinned(path: tagPath, pinned: !currentlyPinned)
                 onGTKMain { [weak self = self] in
                     self?.refreshSidebarAndListKeepingEditor()
+                    self?.scheduleDebouncedSync()
                 }
             }
 
@@ -1270,7 +1331,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
     }
 
     private func runSyncNow(showToast shouldToast: Bool) {
-        guard preferences.hasAnySyncConfigured else {
+        guard preferences.isActiveSyncConfigured else {
             if shouldToast {
                 self.openPreferences(initialPage: "sync")
             }
@@ -1285,12 +1346,16 @@ final class EngramLinuxApplication: @unchecked Sendable {
         let snapshotPrefs = preferences
 
         Task {
-            var summaries: [String] = []
-            var errors: [String] = []
+            var summary = ""
+            var errorText: String? = nil
             var expiredICloudSession = false
 
-            // 1. Direct iCloud (CloudKit Web Services)
-            if snapshotPrefs.hasICloudConfigured {
+            // Strictly one mutually-exclusive sync transport per library
+            switch snapshotPrefs.syncMode {
+            case .none:
+                break
+
+            case .icloud:
                 do {
                     let cfg = CloudKitWebConfig(
                         apiToken: snapshotPrefs.cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1299,17 +1364,15 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     )
                     let adapter = CloudKitWebSyncAdapter(config: cfg, deviceID: "linux-engram")
                     let report = try await adapter.sync(engine: eng)
-                    summaries.append("iCloud ↓\(report.pulled) ↑\(report.pushed)")
+                    summary = "iCloud ↓\(report.pulled) ↑\(report.pushed)"
                 } catch CloudKitWebError.signInRequired {
                     expiredICloudSession = true
-                    errors.append("iCloud session expired — sign in again in Preferences")
+                    errorText = "iCloud session expired — sign in again in Preferences"
                 } catch {
-                    errors.append("iCloud: \(error.localizedDescription)")
+                    errorText = "iCloud: \(error.localizedDescription)"
                 }
-            }
 
-            // 2. WebDAV (with optional E2EE)
-            if snapshotPrefs.hasWebDAVConfigured {
+            case .webdav:
                 do {
                     let pass = snapshotPrefs.webDAVEncryptionPassphrase.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cfg = WebDAVSyncConfig(
@@ -1320,41 +1383,42 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     )
                     let adapter = WebDAVSyncAdapter(config: cfg, deviceID: "linux-engram")
                     let report = try await adapter.sync(engine: eng)
-                    summaries.append("WebDAV ↓\(report.pulled) ↑\(report.pushed)")
+                    summary = "WebDAV ↓\(report.pulled) ↑\(report.pushed)"
                 } catch {
-                    errors.append("WebDAV: \(error.localizedDescription)")
+                    errorText = "WebDAV: \(error.localizedDescription)"
+                }
+
+            case .linkedFolder:
+                if let vaultPath = snapshotPrefs.linkedVaultPath, !vaultPath.isEmpty {
+                    do {
+                        let mirror = VaultMirrorAdapter(vaultURL: URL(fileURLWithPath: vaultPath, isDirectory: true))
+                        let report = try await mirror.sync(engine: eng)
+                        summary = "Linked Folder ↓\(report.imported + report.updatedFromDisk) ↑\(report.exported + report.updatedToDisk)"
+                    } catch {
+                        errorText = "Linked Folder: \(error.localizedDescription)"
+                    }
+                }
+
+            case .folderSync:
+                if let syncPath = snapshotPrefs.folderSyncPath, !syncPath.isEmpty {
+                    do {
+                        let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: syncPath, isDirectory: true))
+                        let report = try await adapter.syncPersisted(engine: eng)
+                        summary = "Folder Sync ↓\(report.pulled) ↑\(report.pushed)"
+                    } catch {
+                        errorText = "Folder Sync: \(error.localizedDescription)"
+                    }
                 }
             }
 
-            // 3. Linked Markdown Folder (Obsidian / Syncthing / Git)
-            if let vaultPath = snapshotPrefs.linkedVaultPath {
-                do {
-                    let mirror = VaultMirrorAdapter(vaultURL: URL(fileURLWithPath: vaultPath, isDirectory: true))
-                    let report = try await mirror.sync(engine: eng)
-                    summaries.append("Vault ↓\(report.imported + report.updatedFromDisk) ↑\(report.exported + report.updatedToDisk)")
-                } catch {
-                    errors.append("Vault: \(error.localizedDescription)")
-                }
-            }
-
-            // 4. Folder Sync Directory
-            if let syncPath = snapshotPrefs.folderSyncPath {
-                do {
-                    let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: syncPath, isDirectory: true))
-                    let report = try await adapter.syncPersisted(engine: eng)
-                    summaries.append("Folder ↓\(report.pulled) ↑\(report.pushed)")
-                } catch {
-                    errors.append("Folder: \(error.localizedDescription)")
-                }
-            }
-
-            let finalSummary = summaries.joined(separator: " · ")
-            let finalError = errors.joined(separator: "; ")
+            let finalSummary = summary
+            let finalError = errorText
             let clearToken = expiredICloudSession
 
             onGTKMain { [weak self = self] in
                 guard let self else { return }
                 self.isSyncRunning = false
+                self.lastSyncDate = Date()
                 if clearToken {
                     self.preferences.cloudKitWebAuthToken = nil
                     self.preferences.save()
@@ -1363,7 +1427,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     self.lastSyncSummary = finalSummary
                     self.refreshLibrary(selectNoteID: self.activeNote?.id)
                 }
-                if !finalError.isEmpty {
+                if let finalError, !finalError.isEmpty {
                     self.sidebar.setSyncStatus("Sync error")
                     if shouldToast || clearToken {
                         self.showToast("Sync issue: \(finalError)")

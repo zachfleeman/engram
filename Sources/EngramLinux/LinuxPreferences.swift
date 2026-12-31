@@ -2,6 +2,25 @@ import Foundation
 import EngramCore
 import EngramSync
 
+/// Mutually exclusive sync transport per library (matching Apple `SyncTransportMode`).
+enum LinuxSyncMode: String, Codable, CaseIterable, Equatable {
+    case none
+    case icloud
+    case webdav
+    case linkedFolder
+    case folderSync
+
+    var label: String {
+        switch self {
+        case .none: "Off"
+        case .icloud: "iCloud"
+        case .webdav: "WebDAV"
+        case .linkedFolder: "Linked Folder"
+        case .folderSync: "Folder Sync"
+        }
+    }
+}
+
 struct LinuxPreferences: Codable, Equatable {
     var followSystemTheme: Bool = true
     var lightThemeID: String = EngramTheme.graphite.id
@@ -26,6 +45,7 @@ struct LinuxPreferences: Codable, Equatable {
     var listDensity: NoteListDensity = .comfortable
     var showTagsInList: Bool = true
     var layoutMode: EditorLayoutMode = .allPanes
+    var syncMode: LinuxSyncMode = .none
     var cloudKitAPIToken: String = ""
     var cloudKitWebAuthToken: String? = nil
     var cloudKitEnvironment: CloudKitWebEnvironment = .production
@@ -35,33 +55,41 @@ struct LinuxPreferences: Codable, Equatable {
     var webDAVEncryptionPassphrase: String = ""
     var linkedVaultPath: String? = nil
     var folderSyncPath: String? = nil
+    var autoLockMinutes: Int = 15
     var lastNoteID: String? = nil
     var windowWidth: Int32 = 1280
     var windowHeight: Int32 = 820
     var sidebarWidth: Int32 = 220
     var noteListWidth: Int32 = 290
 
-    var hasICloudConfigured: Bool {
+    var hasICloudCredentials: Bool {
         !cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !(cloudKitWebAuthToken ?? "").isEmpty
     }
 
-    var hasWebDAVConfigured: Bool {
+    var hasWebDAVURL: Bool {
         !webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    var hasAnySyncConfigured: Bool {
-        hasICloudConfigured || hasWebDAVConfigured || linkedVaultPath != nil || folderSyncPath != nil
+    /// True only when the single selected `syncMode` has the settings required to run.
+    var isActiveSyncConfigured: Bool {
+        switch syncMode {
+        case .none: return false
+        case .icloud: return hasICloudCredentials
+        case .webdav: return hasWebDAVURL
+        case .linkedFolder: return !(linkedVaultPath ?? "").isEmpty
+        case .folderSync: return !(folderSyncPath ?? "").isEmpty
+        }
     }
 
     enum CodingKeys: String, CodingKey {
         case followSystemTheme
         case followSystemAppearance // legacy migration key
         case lightThemeID, darkThemeID, typography, sortOrder, listDensity, showTagsInList
-        case layoutMode
+        case layoutMode, syncMode
         case cloudKitAPIToken, cloudKitWebAuthToken, cloudKitEnvironment
         case webDAVServerURL, webDAVUsername, webDAVPassword, webDAVEncryptionPassphrase
-        case linkedVaultPath, folderSyncPath, lastNoteID
+        case linkedVaultPath, folderSyncPath, autoLockMinutes, lastNoteID
         case windowWidth, windowHeight, sidebarWidth, noteListWidth
     }
 
@@ -89,11 +117,26 @@ struct LinuxPreferences: Codable, Equatable {
         webDAVEncryptionPassphrase = (try? c.decodeIfPresent(String.self, forKey: .webDAVEncryptionPassphrase)) ?? ""
         linkedVaultPath = try? c.decodeIfPresent(String.self, forKey: .linkedVaultPath)
         folderSyncPath = try? c.decodeIfPresent(String.self, forKey: .folderSyncPath)
+        autoLockMinutes = (try? c.decodeIfPresent(Int.self, forKey: .autoLockMinutes)) ?? def.autoLockMinutes
         lastNoteID = try? c.decodeIfPresent(String.self, forKey: .lastNoteID)
         windowWidth = (try? c.decodeIfPresent(Int32.self, forKey: .windowWidth)) ?? def.windowWidth
         windowHeight = (try? c.decodeIfPresent(Int32.self, forKey: .windowHeight)) ?? def.windowHeight
         sidebarWidth = (try? c.decodeIfPresent(Int32.self, forKey: .sidebarWidth)) ?? def.sidebarWidth
         noteListWidth = (try? c.decodeIfPresent(Int32.self, forKey: .noteListWidth)) ?? def.noteListWidth
+
+        if let explicitMode = try? c.decodeIfPresent(LinuxSyncMode.self, forKey: .syncMode) {
+            syncMode = explicitMode
+        } else if !cloudKitAPIToken.isEmpty && !(cloudKitWebAuthToken ?? "").isEmpty {
+            syncMode = .icloud
+        } else if !webDAVServerURL.isEmpty {
+            syncMode = .webdav
+        } else if linkedVaultPath != nil {
+            syncMode = .linkedFolder
+        } else if folderSyncPath != nil {
+            syncMode = .folderSync
+        } else {
+            syncMode = .none
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -106,6 +149,7 @@ struct LinuxPreferences: Codable, Equatable {
         try c.encode(listDensity, forKey: .listDensity)
         try c.encode(showTagsInList, forKey: .showTagsInList)
         try c.encode(layoutMode, forKey: .layoutMode)
+        try c.encode(syncMode, forKey: .syncMode)
         try c.encode(cloudKitAPIToken, forKey: .cloudKitAPIToken)
         try c.encodeIfPresent(cloudKitWebAuthToken, forKey: .cloudKitWebAuthToken)
         try c.encode(cloudKitEnvironment, forKey: .cloudKitEnvironment)
@@ -115,6 +159,7 @@ struct LinuxPreferences: Codable, Equatable {
         try c.encode(webDAVEncryptionPassphrase, forKey: .webDAVEncryptionPassphrase)
         try c.encodeIfPresent(linkedVaultPath, forKey: .linkedVaultPath)
         try c.encodeIfPresent(folderSyncPath, forKey: .folderSyncPath)
+        try c.encode(autoLockMinutes, forKey: .autoLockMinutes)
         try c.encodeIfPresent(lastNoteID, forKey: .lastNoteID)
         try c.encode(windowWidth, forKey: .windowWidth)
         try c.encode(windowHeight, forKey: .windowHeight)
