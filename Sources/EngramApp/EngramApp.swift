@@ -131,13 +131,17 @@ struct EngramApp: App {
                 }
             }
             .task(id: preferences.syncMode) {
-                guard preferences.syncMode == .icloud else { return }
+                guard preferences.syncMode == .icloud || preferences.syncMode == .webdav else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(60))
                     guard !Task.isCancelled else { break }
                     let hasVisibleWindow = NSApp.windows.contains { $0.isVisible && !$0.isMiniaturized }
                     if NSApp.isActive || hasVisibleWindow {
-                        await cloudKitAdapter.fetchChangesIfStarted(userInitiated: false)
+                        if preferences.syncMode == .icloud {
+                            await cloudKitAdapter.fetchChangesIfStarted(userInitiated: false)
+                        } else if preferences.syncMode == .webdav {
+                            await store.syncWebDAVNow()
+                        }
                     }
                 }
             }
@@ -543,6 +547,12 @@ private struct EngramMenuCommands: Commands {
                 Divider()
                 Button("Sync") {
                     Task { await cloudKitAdapter.syncNow() }
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+            } else if preferences.syncMode == .webdav && !preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Divider()
+                Button("Sync") {
+                    Task { await store.syncWebDAVNow() }
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
             } else if preferences.syncMode == .linkedFolder && !preferences.linkedVaultPath.isEmpty {

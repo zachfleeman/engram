@@ -363,6 +363,7 @@ struct IOSSettingsView: View {
 
     private var syncSettings: some View {
         let iCloudOK = CloudKitSyncAdapter.hasCloudKitEntitlement(for: EngramCoreVersion.cloudKitContainerIdentifier)
+        let webDAVHasURL = !preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let headline: String = {
             switch preferences.syncMode {
             case .none: return "Sync is off"
@@ -375,6 +376,9 @@ struct IOSSettingsView: View {
                 case .accountUnavailable: return "iCloud account unavailable"
                 case .error: return "iCloud sync error"
                 }
+            case .webdav:
+                if isSyncing { return "Syncing with WebDAV…" }
+                return webDAVHasURL ? "WebDAV Sync is active" : "Enter a WebDAV server URL"
             case .linkedFolder, .folderSync:
                 return "Up to date"
             }
@@ -393,15 +397,37 @@ struct IOSSettingsView: View {
             if let lastSyncedDate {
                 return "Last synced \(lastSyncedDate.formatted(.relative(presentation: .named)))"
             }
+            if preferences.syncMode == .webdav && webDAVHasURL {
+                let e2ee = !preferences.webDAVPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return e2ee ? "End-to-end encrypted" : preferences.webDAVServerURL
+            }
             return nil
+        }()
+
+        let statusSymbol: String = {
+            switch preferences.syncMode {
+            case .none: return "icloud.slash"
+            case .icloud: return iCloudOK ? "checkmark.icloud.fill" : "exclamationmark.icloud"
+            case .webdav: return webDAVHasURL ? "checkmark.circle.fill" : "externaldrive.badge.icloud"
+            case .linkedFolder, .folderSync: return "folder"
+            }
+        }()
+
+        let statusTint: Color = {
+            switch preferences.syncMode {
+            case .none: return .secondary
+            case .icloud: return iCloudOK ? .accentColor : .orange
+            case .webdav: return webDAVHasURL ? .green : .secondary
+            case .linkedFolder, .folderSync: return .accentColor
+            }
         }()
 
         return Form {
             Section {
                 HStack(spacing: 12) {
-                    Image(systemName: preferences.syncMode == .none ? "icloud.slash" : (preferences.syncMode == .icloud ? (iCloudOK ? "checkmark.icloud.fill" : "exclamationmark.icloud") : "folder"))
+                    Image(systemName: statusSymbol)
                         .font(.system(size: 20))
-                        .foregroundStyle(preferences.syncMode == .none ? Color.secondary : (preferences.syncMode == .icloud && !iCloudOK ? Color.orange : Color.accentColor))
+                        .foregroundStyle(statusTint)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(headline)
                             .font(.subheadline.weight(.medium))
@@ -413,6 +439,7 @@ struct IOSSettingsView: View {
                     }
                     Spacer()
                     if (preferences.syncMode == .icloud && iCloudOK)
+                        || (preferences.syncMode == .webdav && webDAVHasURL)
                         || preferences.syncMode == .linkedFolder
                         || preferences.syncMode == .folderSync {
                         if isSyncing || (preferences.syncMode == .icloud && store.cloudKitStatus == .syncing) {
@@ -423,6 +450,8 @@ struct IOSSettingsView: View {
                                 Task {
                                     if preferences.syncMode == .icloud {
                                         await store.onSyncCloudKitNow?()
+                                    } else if preferences.syncMode == .webdav {
+                                        await store.syncWebDAVNow()
                                     } else if preferences.syncMode == .linkedFolder {
                                         await store.syncLinkedVaultNow()
                                     } else {
@@ -447,17 +476,34 @@ struct IOSSettingsView: View {
                     }
                 }
 
-                if preferences.syncMode == .linkedFolder || preferences.syncMode == .folderSync {
+                if preferences.syncMode == .webdav {
+                    TextField("Server URL", text: $preferences.webDAVServerURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Username (optional)", text: $preferences.webDAVUsername)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Password (optional)", text: $preferences.webDAVPassword)
+                    SecureField("Encryption Passphrase (optional)", text: $preferences.webDAVPassphrase)
+                } else if preferences.syncMode == .linkedFolder || preferences.syncMode == .folderSync {
                     Button("Choose Folder…") {
                         showFolderPicker = true
                     }
                 }
             } footer: {
-                Text(preferences.syncMode == .icloud
-                     ? "Notes, tags, and attachments sync privately through your iCloud account."
-                     : preferences.syncMode == .linkedFolder
-                     ? "Mirrors plain Markdown files two-way with a folder in Files, compatible with Obsidian."
-                     : "Notes stay on this device until sync is enabled.")
+                switch preferences.syncMode {
+                case .icloud:
+                    Text("Notes, tags, and attachments sync privately through your iCloud account.")
+                case .webdav:
+                    Text("Syncs with Nextcloud, OwnCloud, Synology, Fastmail, or any WebDAV server. Add a passphrase for end-to-end encryption.")
+                case .linkedFolder:
+                    Text("Mirrors plain Markdown files two-way with a folder in Files, compatible with Obsidian.")
+                case .folderSync:
+                    Text("Exchanges snapshots through a shared folder.")
+                case .none:
+                    Text("Notes stay on this device until sync is enabled.")
+                }
             }
         }
         .navigationTitle("Sync")

@@ -38,7 +38,8 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private var hasConfiguredVault: Bool = false
     private var vaultHint: String? = nil
     private var lastSyncSummary: String = ""
-    private var folderSyncBases: [String: SyncNoteSnapshot] = [:]
+    private var isSyncRunning: Bool = false
+    private var syncPollTimerID: guint = 0
     private var navHistory: [String] = []
     private var navIndex: Int = -1
     private var isNavigatingHistory = false
@@ -140,6 +141,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
         registerActionsAndShortcuts()
         applyThemeAndAppearance()
         startSystemThemeWatcher()
+        scheduleNextBackgroundSync()
         applyLayoutMode(preferences.layoutMode)
         noteList.configure(
             density: preferences.listDensity,
@@ -178,6 +180,17 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 }
             }
             self.scheduleNextSystemThemeCheck()
+        }
+    }
+
+    private func scheduleNextBackgroundSync() {
+        syncPollTimerID = scheduleGTKTimeout(ms: 60_000) { [weak self] in
+            guard let self else { return }
+            self.syncPollTimerID = 0
+            if self.preferences.hasAnySyncConfigured && !self.isSyncRunning {
+                self.runSyncNow(showToast: false)
+            }
+            self.scheduleNextBackgroundSync()
         }
     }
 
@@ -261,6 +274,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
             self?.noteList.focusSearch()
         }
         addAction("preferences", accel1: "<Ctrl>comma") { [weak self] in self?.openPreferences() }
+        addAction("preferences-sync", accel1: "<Ctrl><Shift>comma") { [weak self] in self?.openPreferences(initialPage: "sync") }
         addAction("layout-1", accel1: "<Ctrl>1") { [weak self] in self?.applyLayoutMode(.editorOnly) }
         addAction("layout-2", accel1: "<Ctrl>2") { [weak self] in self?.applyLayoutMode(.listAndEditor) }
         addAction("layout-3", accel1: "<Ctrl>3") { [weak self] in self?.applyLayoutMode(.allPanes) }
@@ -377,7 +391,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     self.hasConfiguredVault = !keys.isEmpty
                     self.vaultHint = keys.first(where: { $0.isActive })?.hint ?? keys.first?.hint
                     self.refreshLibrary(selectNoteID: finalInitialNoteID)
-                    if self.preferences.linkedVaultPath != nil || self.preferences.folderSyncPath != nil {
+                    if self.preferences.hasAnySyncConfigured {
                         self.runSyncNow(showToast: false)
                     }
                 }
@@ -1133,7 +1147,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
 
     // MARK: - Preferences, Sync, Export & Backup
 
-    private func openPreferences() {
+    private func openPreferences(initialPage: String? = nil) {
         systemThemeSnapshot = SystemThemeProvider.loadActive()
         EngramDialogs.presentPreferences(
             parent: window,
@@ -1143,12 +1157,19 @@ final class EngramLinuxApplication: @unchecked Sendable {
             hasVault: hasConfiguredVault,
             vaultHint: vaultHint,
             lastSyncSummary: lastSyncSummary,
+            initialPage: initialPage,
             onUpdatePreferences: { [weak self] updated in
                 guard let self else { return }
                 let densityChanged = updated.listDensity != self.preferences.listDensity
+                let appearanceChanged = updated.followSystemTheme != self.preferences.followSystemTheme
+                    || updated.lightThemeID != self.preferences.lightThemeID
+                    || updated.darkThemeID != self.preferences.darkThemeID
+                    || updated.typography != self.preferences.typography
                 self.preferences = updated
                 self.preferences.save()
-                self.applyThemeAndAppearance()
+                if appearanceChanged {
+                    self.applyThemeAndAppearance()
+                }
                 if densityChanged {
                     self.noteList.configure(
                         density: updated.listDensity,
@@ -1157,6 +1178,12 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     )
                     self.refreshSidebarAndListKeepingEditor()
                 }
+            },
+            onSignInICloud: { [weak self] updatedPrefs, completion in
+                self?.signInToICloud(updatedPrefs, completion: completion)
+            },
+            onSignOutICloud: { [weak self] in
+                self?.signOutOfICloud()
             },
             onSyncNow: { [weak self] in self?.runSyncNow(showToast: true) },
             onSetupVaultPassword: { [weak self] pw, hint in self?.setupVaultPassword(pw, hint: hint) },
@@ -1175,51 +1202,177 @@ final class EngramLinuxApplication: @unchecked Sendable {
         )
     }
 
+    private func signInToICloud(
+        _ updatedPrefs: LinuxPreferences,
+        completion: @escaping @Sendable (Bool, String) -> Void
+    ) {
+        preferences = updatedPrefs
+        preferences.save()
+
+        let apiToken = updatedPrefs.cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiToken.isEmpty else {
+            showToast("Enter your CloudKit Web API Token first")
+            completion(false, "API token required")
+            return
+        }
+
+        let config = CloudKitWebConfig(
+            apiToken: apiToken,
+            webAuthToken: updatedPrefs.cloudKitWebAuthToken,
+            environment: updatedPrefs.cloudKitEnvironment
+        )
+        let adapter = CloudKitWebSyncAdapter(config: config)
+
+        Task {
+            do {
+                let status = try await adapter.checkAuthentication()
+                switch status {
+                case .signedIn:
+                    onGTKMain { [weak self = self] in
+                        completion(true, "Signed in to iCloud")
+                        self?.showToast("Connected to iCloud")
+                        self?.runSyncNow(showToast: true)
+                    }
+                case let .signInRequired(redirectURL):
+                    onGTKMain { [weak self = self] in
+                        guard let self else { return }
+                        EngramDialogs.presentAppleIDSignIn(
+                            parent: self.window,
+                            redirectURL: redirectURL,
+                            onTokenCaptured: { [weak self] token in
+                                guard let self else { return }
+                                self.preferences.cloudKitWebAuthToken = token
+                                self.preferences.save()
+                                completion(true, "Signed in to iCloud")
+                                self.showToast("Signed in to iCloud")
+                                self.runSyncNow(showToast: true)
+                            },
+                            onCancelled: {
+                                completion(false, "Not signed in")
+                            }
+                        )
+                    }
+                }
+            } catch {
+                let msg = error.localizedDescription
+                onGTKMain { [weak self = self] in
+                    completion(false, "Connection failed")
+                    self?.showToast("iCloud error: \(msg)")
+                }
+            }
+        }
+    }
+
+    private func signOutOfICloud() {
+        preferences.cloudKitWebAuthToken = nil
+        preferences.save()
+        showToast("Signed out of iCloud")
+    }
+
     private func runSyncNow(showToast shouldToast: Bool) {
-        let vaultPath = preferences.linkedVaultPath
-        let syncPath = preferences.folderSyncPath
-        guard vaultPath != nil || syncPath != nil else {
+        guard preferences.hasAnySyncConfigured else {
             if shouldToast {
-                self.showToast("Link a Markdown or Sync folder in Preferences first")
+                self.openPreferences(initialPage: "sync")
             }
             return
         }
+        guard !isSyncRunning else { return }
+        isSyncRunning = true
 
         editor.flushPendingSave()
         sidebar.setSyncStatus("Syncing…")
         let eng = engine!
-        let existingBases = folderSyncBases
+        let snapshotPrefs = preferences
 
         Task {
             var summaries: [String] = []
-            var updatedBases = existingBases
-            do {
-                if let vaultPath {
+            var errors: [String] = []
+            var expiredICloudSession = false
+
+            // 1. Direct iCloud (CloudKit Web Services)
+            if snapshotPrefs.hasICloudConfigured {
+                do {
+                    let cfg = CloudKitWebConfig(
+                        apiToken: snapshotPrefs.cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                        webAuthToken: snapshotPrefs.cloudKitWebAuthToken,
+                        environment: snapshotPrefs.cloudKitEnvironment
+                    )
+                    let adapter = CloudKitWebSyncAdapter(config: cfg, deviceID: "linux-engram")
+                    let report = try await adapter.sync(engine: eng)
+                    summaries.append("iCloud ↓\(report.pulled) ↑\(report.pushed)")
+                } catch CloudKitWebError.signInRequired {
+                    expiredICloudSession = true
+                    errors.append("iCloud session expired — sign in again in Preferences")
+                } catch {
+                    errors.append("iCloud: \(error.localizedDescription)")
+                }
+            }
+
+            // 2. WebDAV (with optional E2EE)
+            if snapshotPrefs.hasWebDAVConfigured {
+                do {
+                    let pass = snapshotPrefs.webDAVEncryptionPassphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cfg = WebDAVSyncConfig(
+                        serverURL: snapshotPrefs.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                        username: snapshotPrefs.webDAVUsername,
+                        password: snapshotPrefs.webDAVPassword,
+                        encryptionPassphrase: pass.isEmpty ? nil : pass
+                    )
+                    let adapter = WebDAVSyncAdapter(config: cfg, deviceID: "linux-engram")
+                    let report = try await adapter.sync(engine: eng)
+                    summaries.append("WebDAV ↓\(report.pulled) ↑\(report.pushed)")
+                } catch {
+                    errors.append("WebDAV: \(error.localizedDescription)")
+                }
+            }
+
+            // 3. Linked Markdown Folder (Obsidian / Syncthing / Git)
+            if let vaultPath = snapshotPrefs.linkedVaultPath {
+                do {
                     let mirror = VaultMirrorAdapter(vaultURL: URL(fileURLWithPath: vaultPath, isDirectory: true))
                     let report = try await mirror.sync(engine: eng)
                     summaries.append("Vault ↓\(report.imported + report.updatedFromDisk) ↑\(report.exported + report.updatedToDisk)")
+                } catch {
+                    errors.append("Vault: \(error.localizedDescription)")
                 }
-                if let syncPath {
+            }
+
+            // 4. Folder Sync Directory
+            if let syncPath = snapshotPrefs.folderSyncPath {
+                do {
                     let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: syncPath, isDirectory: true))
-                    let report = try await adapter.sync(engine: eng, baseSnapshots: &updatedBases)
-                    summaries.append("Sync ↓\(report.pulled) ↑\(report.pushed)")
+                    let report = try await adapter.syncPersisted(engine: eng)
+                    summaries.append("Folder ↓\(report.pulled) ↑\(report.pushed)")
+                } catch {
+                    errors.append("Folder: \(error.localizedDescription)")
                 }
-                let finalSummary = summaries.joined(separator: " · ")
-                let capturedBases = updatedBases
-                onGTKMain { [weak self = self] in
-                    guard let self else { return }
-                    self.folderSyncBases = capturedBases
+            }
+
+            let finalSummary = summaries.joined(separator: " · ")
+            let finalError = errors.joined(separator: "; ")
+            let clearToken = expiredICloudSession
+
+            onGTKMain { [weak self = self] in
+                guard let self else { return }
+                self.isSyncRunning = false
+                if clearToken {
+                    self.preferences.cloudKitWebAuthToken = nil
+                    self.preferences.save()
+                }
+                if !finalSummary.isEmpty {
                     self.lastSyncSummary = finalSummary
-                    self.sidebar.setSyncStatus("Synced")
                     self.refreshLibrary(selectNoteID: self.activeNote?.id)
-                    if shouldToast {
+                }
+                if !finalError.isEmpty {
+                    self.sidebar.setSyncStatus("Sync error")
+                    if shouldToast || clearToken {
+                        self.showToast("Sync issue: \(finalError)")
+                    }
+                } else {
+                    self.sidebar.setSyncStatus("Synced")
+                    if shouldToast && !finalSummary.isEmpty {
                         self.showToast("Sync complete: \(finalSummary)")
                     }
-                }
-            } catch {
-                onGTKMain { [weak self = self] in
-                    self?.sidebar.setSyncStatus("Sync error")
-                    self?.showToast("Sync failed: \(error.localizedDescription)")
                 }
             }
         }

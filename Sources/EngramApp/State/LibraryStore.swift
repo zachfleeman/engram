@@ -160,6 +160,8 @@ public final class LibraryStore {
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var linkedVaultDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var webDAVDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var isWebDAVSyncing = false
     @ObservationIgnored private nonisolated(unsafe) var autoLockTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var terminateObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
@@ -218,8 +220,12 @@ public final class LibraryStore {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.preferences.syncMode == .icloud else { return }
-                await self.onSyncCloudKitNow?()
+                guard let self else { return }
+                if self.preferences.syncMode == .icloud {
+                    await self.onSyncCloudKitNow?()
+                } else if self.preferences.syncMode == .webdav {
+                    await self.syncWebDAVNow()
+                }
             }
         }
         let activeObs = NotificationCenter.default.addObserver(
@@ -228,8 +234,12 @@ public final class LibraryStore {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.preferences.syncMode == .icloud else { return }
-                await self.onSyncCloudKitNow?()
+                guard let self else { return }
+                if self.preferences.syncMode == .icloud {
+                    await self.onSyncCloudKitNow?()
+                } else if self.preferences.syncMode == .webdav {
+                    await self.syncWebDAVNow()
+                }
             }
         }
         workspaceObservers = [sleepObs, screenObs, wakeObs]
@@ -271,6 +281,8 @@ public final class LibraryStore {
                 }
                 if self.preferences.syncMode == .icloud {
                     await self.onSyncCloudKitNow?()
+                } else if self.preferences.syncMode == .webdav {
+                    await self.syncWebDAVNow()
                 }
             }
         }
@@ -1075,15 +1087,24 @@ public final class LibraryStore {
             preferences.syncMode = mode
         }
 
-        // Stop any active Linked Folder watcher before changing transport
+        // Stop any active Linked Folder / WebDAV debounce tasks before changing transport
         linkedVaultDebounceTask?.cancel()
         linkedVaultDebounceTask = nil
+        webDAVDebounceTask?.cancel()
+        webDAVDebounceTask = nil
         if let existing = linkedVaultAdapter {
             await existing.stopWatching()
             linkedVaultAdapter = nil
         }
 
         onSyncTransportChanged?(mode)
+
+        if mode == .webdav {
+            if !preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                await syncWebDAVNow()
+            }
+            return
+        }
 
         guard mode == .linkedFolder else { return }
 
@@ -1138,6 +1159,44 @@ public final class LibraryStore {
         }
     }
 
+    public func syncWebDAVNow() async {
+        guard preferences.syncMode == .webdav else { return }
+        let rawURL = preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawURL.isEmpty, !isWebDAVSyncing else { return }
+        isWebDAVSyncing = true
+        defer { isWebDAVSyncing = false }
+        await flushPendingSave(commitTitle: false)
+        do {
+            let pass = preferences.webDAVPassphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            let config = WebDAVSyncConfig(
+                serverURL: rawURL,
+                username: preferences.webDAVUsername,
+                password: preferences.webDAVPassword,
+                encryptionPassphrase: pass.isEmpty ? nil : pass
+            )
+            #if os(macOS)
+            let deviceTag = "mac-engram"
+            #else
+            let deviceTag = "ios-engram"
+            #endif
+            let adapter = WebDAVSyncAdapter(config: config, deviceID: deviceTag)
+            _ = try await adapter.sync(engine: engine)
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func scheduleWebDAVSync() {
+        guard preferences.syncMode == .webdav else { return }
+        webDAVDebounceTask?.cancel()
+        webDAVDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            await self.syncWebDAVNow()
+        }
+    }
+
     private func scheduleLinkedVaultSync() {
         guard preferences.syncMode == .linkedFolder else { return }
         linkedVaultDebounceTask?.cancel()
@@ -1152,6 +1211,8 @@ public final class LibraryStore {
         switch preferences.syncMode {
         case .icloud:
             onNoteSavedForSync?(noteID)
+        case .webdav:
+            scheduleWebDAVSync()
         case .linkedFolder:
             scheduleLinkedVaultSync()
         case .none, .folderSync:
@@ -1163,6 +1224,8 @@ public final class LibraryStore {
         switch preferences.syncMode {
         case .icloud:
             onNoteDeletedForSync?(noteID)
+        case .webdav:
+            scheduleWebDAVSync()
         case .linkedFolder:
             scheduleLinkedVaultSync()
         case .none, .folderSync:

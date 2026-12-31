@@ -1,5 +1,6 @@
 import Foundation
 import EngramCore
+import EngramSync
 
 struct LinuxPreferences: Codable, Equatable {
     var followSystemTheme: Bool = true
@@ -25,6 +26,13 @@ struct LinuxPreferences: Codable, Equatable {
     var listDensity: NoteListDensity = .comfortable
     var showTagsInList: Bool = true
     var layoutMode: EditorLayoutMode = .allPanes
+    var cloudKitAPIToken: String = ""
+    var cloudKitWebAuthToken: String? = nil
+    var cloudKitEnvironment: CloudKitWebEnvironment = .production
+    var webDAVServerURL: String = ""
+    var webDAVUsername: String = ""
+    var webDAVPassword: String = ""
+    var webDAVEncryptionPassphrase: String = ""
     var linkedVaultPath: String? = nil
     var folderSyncPath: String? = nil
     var lastNoteID: String? = nil
@@ -33,11 +41,27 @@ struct LinuxPreferences: Codable, Equatable {
     var sidebarWidth: Int32 = 220
     var noteListWidth: Int32 = 290
 
+    var hasICloudConfigured: Bool {
+        !cloudKitAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !(cloudKitWebAuthToken ?? "").isEmpty
+    }
+
+    var hasWebDAVConfigured: Bool {
+        !webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasAnySyncConfigured: Bool {
+        hasICloudConfigured || hasWebDAVConfigured || linkedVaultPath != nil || folderSyncPath != nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case followSystemTheme
         case followSystemAppearance // legacy migration key
         case lightThemeID, darkThemeID, typography, sortOrder, listDensity, showTagsInList
-        case layoutMode, linkedVaultPath, folderSyncPath, lastNoteID
+        case layoutMode
+        case cloudKitAPIToken, cloudKitWebAuthToken, cloudKitEnvironment
+        case webDAVServerURL, webDAVUsername, webDAVPassword, webDAVEncryptionPassphrase
+        case linkedVaultPath, folderSyncPath, lastNoteID
         case windowWidth, windowHeight, sidebarWidth, noteListWidth
     }
 
@@ -56,6 +80,13 @@ struct LinuxPreferences: Codable, Equatable {
         listDensity = (try? c.decodeIfPresent(NoteListDensity.self, forKey: .listDensity)) ?? def.listDensity
         showTagsInList = (try? c.decodeIfPresent(Bool.self, forKey: .showTagsInList)) ?? def.showTagsInList
         layoutMode = (try? c.decodeIfPresent(EditorLayoutMode.self, forKey: .layoutMode)) ?? def.layoutMode
+        cloudKitAPIToken = (try? c.decodeIfPresent(String.self, forKey: .cloudKitAPIToken)) ?? ""
+        cloudKitWebAuthToken = try? c.decodeIfPresent(String.self, forKey: .cloudKitWebAuthToken)
+        cloudKitEnvironment = (try? c.decodeIfPresent(CloudKitWebEnvironment.self, forKey: .cloudKitEnvironment)) ?? .production
+        webDAVServerURL = (try? c.decodeIfPresent(String.self, forKey: .webDAVServerURL)) ?? ""
+        webDAVUsername = (try? c.decodeIfPresent(String.self, forKey: .webDAVUsername)) ?? ""
+        webDAVPassword = (try? c.decodeIfPresent(String.self, forKey: .webDAVPassword)) ?? ""
+        webDAVEncryptionPassphrase = (try? c.decodeIfPresent(String.self, forKey: .webDAVEncryptionPassphrase)) ?? ""
         linkedVaultPath = try? c.decodeIfPresent(String.self, forKey: .linkedVaultPath)
         folderSyncPath = try? c.decodeIfPresent(String.self, forKey: .folderSyncPath)
         lastNoteID = try? c.decodeIfPresent(String.self, forKey: .lastNoteID)
@@ -75,6 +106,13 @@ struct LinuxPreferences: Codable, Equatable {
         try c.encode(listDensity, forKey: .listDensity)
         try c.encode(showTagsInList, forKey: .showTagsInList)
         try c.encode(layoutMode, forKey: .layoutMode)
+        try c.encode(cloudKitAPIToken, forKey: .cloudKitAPIToken)
+        try c.encodeIfPresent(cloudKitWebAuthToken, forKey: .cloudKitWebAuthToken)
+        try c.encode(cloudKitEnvironment, forKey: .cloudKitEnvironment)
+        try c.encode(webDAVServerURL, forKey: .webDAVServerURL)
+        try c.encode(webDAVUsername, forKey: .webDAVUsername)
+        try c.encode(webDAVPassword, forKey: .webDAVPassword)
+        try c.encode(webDAVEncryptionPassphrase, forKey: .webDAVEncryptionPassphrase)
         try c.encodeIfPresent(linkedVaultPath, forKey: .linkedVaultPath)
         try c.encodeIfPresent(folderSyncPath, forKey: .folderSyncPath)
         try c.encodeIfPresent(lastNoteID, forKey: .lastNoteID)
@@ -120,6 +158,7 @@ struct LinuxPreferences: Codable, Equatable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(self) {
             try? data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }
 }

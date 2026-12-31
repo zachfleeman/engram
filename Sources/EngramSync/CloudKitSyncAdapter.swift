@@ -82,6 +82,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     private static let vaultKeyPrefix = "vk:"
     private static let tagPrefix = "tag:"
     private static let blobPrefix = "blob:"
+    public static let vaultKeyAttachmentMimeType = "application/vnd.engram.vaultkey+json"
 
     public enum RecordType {
         public static let note = "ENNote"
@@ -449,7 +450,11 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     public func enqueueVaultKeySave(keyID: String) {
         guard let ckSyncEngine, !keyID.isEmpty else { return }
         let recordID = Self.vaultKeyRecordID(keyID: keyID)
-        ckSyncEngine.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
+        let companionID = Self.attachmentRecordID(blobHash: "vaultkey-\(keyID)")
+        ckSyncEngine.state.add(pendingRecordZoneChanges: [
+            .saveRecord(recordID),
+            .saveRecord(companionID)
+        ])
         scheduleFastSend()
     }
 
@@ -573,19 +578,18 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             record["keyID"] = snap.keyID as NSString?
             record.encryptedValues["body"] = nil
             record["bodyAsset"] = nil
-            // Bug #15: Overflow large encrypted cipher payloads (> 450 KB) into CKAsset under `cipherAsset`
+            // Always attach `cipherAsset` so cross-platform CloudKit Web Services (Linux/Android)
+            // can read/write ChaCha20-Poly1305 locked notes alongside Apple CKSyncEngine.
+            try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
+            let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).cipher.bin")
+            try cipher.write(to: tmp, options: [.atomic])
+            lock.withLock { tempAssetFiles.append(tmp) }
+            record["cipherAsset"] = CKAsset(fileURL: tmp)
+            record["cipher"] = nil
             if cipher.count > 450_000 {
-                try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
-                let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).cipher.bin")
-                try cipher.write(to: tmp, options: [.atomic])
-                lock.withLock { tempAssetFiles.append(tmp) }
-                record["cipherAsset"] = CKAsset(fileURL: tmp)
                 record.encryptedValues["cipher"] = nil
-                record["cipher"] = nil
             } else {
-                record["cipher"] = nil
                 record.encryptedValues["cipher"] = cipher as NSData
-                record["cipherAsset"] = nil
             }
         } else {
             record["locked"] = 0 as NSNumber
@@ -594,16 +598,17 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             record["cipherAsset"] = nil
             record["keyID"] = nil
             let bodyData = Data(snap.body.utf8)
+            // Always populate `bodyAsset` so Linux/Android CloudKit Web Services can sync
+            // directly with the exact same `ENNote` record without schema changes.
+            try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
+            let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).bin")
+            try bodyData.write(to: tmp, options: [.atomic])
+            lock.withLock { tempAssetFiles.append(tmp) }
+            record["bodyAsset"] = CKAsset(fileURL: tmp)
             if bodyData.count > 450_000 {
-                try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
-                let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).bin")
-                try bodyData.write(to: tmp, options: [.atomic])
-                lock.withLock { tempAssetFiles.append(tmp) }
-                record["bodyAsset"] = CKAsset(fileURL: tmp)
                 record.encryptedValues["body"] = nil
             } else {
                 record.encryptedValues["body"] = snap.body as NSString
-                record["bodyAsset"] = nil
             }
         }
         record["createdAt"] = NSNumber(value: snap.createdAt)
@@ -662,9 +667,14 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             return decoded
         }()
 
+        let encryptedTitle = (record.encryptedValues["title"] as? String) ?? ""
+        let resolvedTitle = !encryptedTitle.isEmpty
+            ? encryptedTitle
+            : (locked ? "" : MarkdownParser().parse(body).title)
+
         return SyncNoteSnapshot(
             id: record.recordID.recordName,
-            title: (record.encryptedValues["title"] as? String) ?? "",
+            title: resolvedTitle,
             body: body,
             createdAt: (record["createdAt"] as? NSNumber)?.int64Value ?? Note.nowMs(),
             modifiedAt: (record["modifiedAt"] as? NSNumber)?.int64Value ?? Note.nowMs(),
@@ -1273,6 +1283,30 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
 
     private func buildAttachmentRecord(blobHash: String, recordID: CKRecord.ID) async -> CKRecord? {
         let cleanHash = blobHash.lowercased()
+        // Cross-platform VaultKey companion attachment (`blob:vaultkey-<keyID>`)
+        if cleanHash.hasPrefix("vaultkey-") {
+            let keyID = String(cleanHash.dropFirst("vaultkey-".count))
+            guard let keys = try? await engine.reader.listVaultKeys(),
+                  let key = keys.first(where: { $0.keyID.lowercased() == keyID }),
+                  let payload = try? JSONEncoder().encode(key) else {
+                return nil
+            }
+            try? FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
+            let tmp = tempAssetsDir.appendingPathComponent("\(UUID().uuidString).vk.json")
+            guard (try? payload.write(to: tmp, options: [.atomic])) != nil else { return nil }
+            lock.withLock { tempAssetFiles.append(tmp) }
+            let record = CKRecord(recordType: RecordType.attachment, recordID: recordID)
+            Self.encodeAttachmentRecord(
+                blobHash: cleanHash,
+                fileURL: tmp,
+                mimeType: Self.vaultKeyAttachmentMimeType,
+                size: Int64(payload.count),
+                encrypted: false,
+                into: record
+            )
+            return record
+        }
+
         // Avoid redundant uploads for immutable content-addressed blobs already synced to CloudKit
         if lock.withLock({ uploadedBlobHashes.contains(cleanHash) }) {
             return nil
@@ -1497,6 +1531,14 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
     }
 
     internal func mergeIncomingAttachment(_ remoteAtt: SyncAttachmentRecord) async {
+        // Cross-platform VaultKey companion asset written by Linux/Android/macOS/iOS
+        if remoteAtt.mimeType == Self.vaultKeyAttachmentMimeType {
+            if let data = try? Data(contentsOf: remoteAtt.assetURL),
+               let keyRec = try? JSONDecoder().decode(VaultKeyRecord.self, from: data) {
+                await mergeIncomingVaultKey(keyRec)
+            }
+            return
+        }
         if engine.blobStore.exists(hash: remoteAtt.blobHash) {
             if remoteAtt.encrypted {
                 try? await engine.writer.registerEncryptedBlob(hash: remoteAtt.blobHash, size: remoteAtt.size)

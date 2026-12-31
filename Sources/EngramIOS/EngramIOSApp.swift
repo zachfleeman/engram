@@ -278,12 +278,20 @@ private struct IOSAppearanceHost: View {
             showGraph: $showGraph
         )
         .task(id: "\(preferences.syncMode.rawValue)-\(scenePhase)") {
-            guard preferences.syncMode == .icloud, scenePhase == .active else { return }
-            await cloudKitAdapter.fetchChangesIfStarted(userInitiated: true)
+            guard (preferences.syncMode == .icloud || preferences.syncMode == .webdav), scenePhase == .active else { return }
+            if preferences.syncMode == .icloud {
+                await cloudKitAdapter.fetchChangesIfStarted(userInitiated: true)
+            } else {
+                await store.syncWebDAVNow()
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
                 guard !Task.isCancelled else { break }
-                await cloudKitAdapter.fetchChangesIfStarted(userInitiated: false)
+                if preferences.syncMode == .icloud {
+                    await cloudKitAdapter.fetchChangesIfStarted(userInitiated: false)
+                } else {
+                    await store.syncWebDAVNow()
+                }
             }
         }
     }

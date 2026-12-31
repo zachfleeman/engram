@@ -2,10 +2,11 @@ import SwiftUI
 import EngramCore
 import EngramSync
 
-/// Mutually exclusive sync transport per library (CloudKit OR a folder, never both).
+/// Mutually exclusive sync transport per library (CloudKit, WebDAV, or a folder).
 public enum SyncTransportMode: String, Codable, Sendable, CaseIterable {
     case none
     case icloud
+    case webdav
     case linkedFolder
     case folderSync
 
@@ -13,6 +14,7 @@ public enum SyncTransportMode: String, Codable, Sendable, CaseIterable {
         switch self {
         case .none: "Off"
         case .icloud: "iCloud"
+        case .webdav: "WebDAV"
         case .linkedFolder: "Linked Folder"
         case .folderSync: "Folder Sync"
         }
@@ -53,6 +55,10 @@ public final class AppPreferences {
         var recentWorkspaces: [String] = []
 
         var syncMode: SyncTransportMode = .none
+        var webDAVServerURL: String = ""
+        var webDAVUsername: String = ""
+        var webDAVPassword: String = ""
+        var webDAVPassphrase: String = ""
         var linkedVaultPath: String = ""
         var folderSyncPath: String = FolderSyncAdapter.defaultICloudDriveURL().path
         var autoLockMinutes: Int = 15
@@ -75,6 +81,10 @@ public final class AppPreferences {
             layoutMode: EditorLayoutMode = .allPanes,
             recentWorkspaces: [String] = [],
             syncMode: SyncTransportMode = AppPreferences.defaultSyncMode(),
+            webDAVServerURL: String = "",
+            webDAVUsername: String = "",
+            webDAVPassword: String = "",
+            webDAVPassphrase: String = "",
             linkedVaultPath: String = "",
             folderSyncPath: String = FolderSyncAdapter.defaultICloudDriveURL().path,
             autoLockMinutes: Int = 15,
@@ -96,6 +106,10 @@ public final class AppPreferences {
             self.layoutMode = layoutMode
             self.recentWorkspaces = recentWorkspaces
             self.syncMode = syncMode
+            self.webDAVServerURL = webDAVServerURL
+            self.webDAVUsername = webDAVUsername
+            self.webDAVPassword = webDAVPassword
+            self.webDAVPassphrase = webDAVPassphrase
             self.linkedVaultPath = linkedVaultPath
             self.folderSyncPath = folderSyncPath
             self.autoLockMinutes = autoLockMinutes
@@ -119,6 +133,10 @@ public final class AppPreferences {
             case layoutMode
             case recentWorkspaces
             case syncMode
+            case webDAVServerURL
+            case webDAVUsername
+            case webDAVPassword
+            case webDAVPassphrase
             case linkedVaultPath
             case folderSyncPath
             case autoLockMinutes
@@ -144,6 +162,10 @@ public final class AppPreferences {
             self.recentWorkspaces = try c.decodeIfPresent([String].self, forKey: .recentWorkspaces) ?? []
 
             self.syncMode = try c.decodeIfPresent(SyncTransportMode.self, forKey: .syncMode) ?? AppPreferences.defaultSyncMode()
+            self.webDAVServerURL = try c.decodeIfPresent(String.self, forKey: .webDAVServerURL) ?? ""
+            self.webDAVUsername = try c.decodeIfPresent(String.self, forKey: .webDAVUsername) ?? ""
+            self.webDAVPassword = try c.decodeIfPresent(String.self, forKey: .webDAVPassword) ?? ""
+            self.webDAVPassphrase = try c.decodeIfPresent(String.self, forKey: .webDAVPassphrase) ?? ""
             self.linkedVaultPath = try c.decodeIfPresent(String.self, forKey: .linkedVaultPath) ?? ""
             self.folderSyncPath = try c.decodeIfPresent(String.self, forKey: .folderSyncPath) ?? FolderSyncAdapter.defaultICloudDriveURL().path
             self.autoLockMinutes = try c.decodeIfPresent(Int.self, forKey: .autoLockMinutes) ?? 15
@@ -168,6 +190,10 @@ public final class AppPreferences {
     public var recentWorkspaces: [String] { didSet { save() } }
 
     public var syncMode: SyncTransportMode { didSet { save() } }
+    public var webDAVServerURL: String { didSet { save() } }
+    public var webDAVUsername: String { didSet { save() } }
+    public var webDAVPassword: String { didSet { save() } }
+    public var webDAVPassphrase: String { didSet { save() } }
     public var linkedVaultPath: String { didSet { save() } }
     public var folderSyncPath: String { didSet { save() } }
     public var autoLockMinutes: Int { didSet { save() } }
@@ -202,6 +228,10 @@ public final class AppPreferences {
         self.recentWorkspaces = loaded.recentWorkspaces
 
         self.syncMode = loaded.syncMode
+        self.webDAVServerURL = loaded.webDAVServerURL
+        self.webDAVUsername = loaded.webDAVUsername
+        self.webDAVPassword = loaded.webDAVPassword
+        self.webDAVPassphrase = loaded.webDAVPassphrase
         self.linkedVaultPath = loaded.linkedVaultPath
         self.folderSyncPath = loaded.folderSyncPath
         self.autoLockMinutes = loaded.autoLockMinutes
@@ -274,6 +304,10 @@ public final class AppPreferences {
             layoutMode: layoutMode,
             recentWorkspaces: recentWorkspaces,
             syncMode: syncMode,
+            webDAVServerURL: webDAVServerURL,
+            webDAVUsername: webDAVUsername,
+            webDAVPassword: webDAVPassword,
+            webDAVPassphrase: webDAVPassphrase,
             linkedVaultPath: linkedVaultPath,
             folderSyncPath: folderSyncPath,
             autoLockMinutes: autoLockMinutes,

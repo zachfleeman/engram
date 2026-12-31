@@ -1,9 +1,40 @@
 import Foundation
 import CAdwaita
+import CWebKit
 import EngramCore
+import EngramSync
 
 /// Native Libadwaita Preferences Dialog, Quick Open Palette, Note Info Popover, and Action Dialogs.
 enum EngramDialogs {
+    private final class ICloudAuthRowState: @unchecked Sendable {
+        var dialogAlive: Bool = true
+        var isSignedIn: Bool
+        let accountRow: UnsafeMutablePointer<GtkWidget>
+        let authButton: UnsafeMutablePointer<GtkWidget>
+
+        init(
+            isSignedIn: Bool,
+            accountRow: UnsafeMutablePointer<GtkWidget>,
+            authButton: UnsafeMutablePointer<GtkWidget>
+        ) {
+            self.isSignedIn = isSignedIn
+            self.accountRow = accountRow
+            self.authButton = authButton
+        }
+
+        func apply(signedIn: Bool, statusMessage: String) {
+            guard dialogAlive else { return }
+            isSignedIn = signedIn
+            adw_action_row_set_subtitle(engram_as_adw_action_row(accountRow), statusMessage)
+            if signedIn {
+                gtk_button_set_label(engram_as_button(authButton), "Sign Out")
+                gtk_widget_remove_css_class(authButton, "suggested-action")
+            } else {
+                gtk_button_set_label(engram_as_button(authButton), "Sign in with Apple ID")
+                gtk_widget_add_css_class(authButton, "suggested-action")
+            }
+        }
+    }
 
     // MARK: - Preferences Dialog (AdwPreferencesDialog)
 
@@ -15,7 +46,10 @@ enum EngramDialogs {
         hasVault: Bool,
         vaultHint: String?,
         lastSyncSummary: String,
+        initialPage: String? = nil,
         onUpdatePreferences: @escaping (LinuxPreferences) -> Void,
+        onSignInICloud: @escaping (LinuxPreferences, @escaping @Sendable (Bool, String) -> Void) -> Void,
+        onSignOutICloud: @escaping () -> Void,
         onSyncNow: @escaping () -> Void,
         onSetupVaultPassword: @escaping (String, String?) -> Void,
         onLockAllNotes: @escaping () -> Void,
@@ -35,6 +69,7 @@ enum EngramDialogs {
 
         // ===== PAGE 1: APPEARANCE =====
         let appearancePage = adw_preferences_page_new()!
+        adw_preferences_page_set_name(engram_as_adw_preferences_page(appearancePage), "appearance")
         adw_preferences_page_set_title(engram_as_adw_preferences_page(appearancePage), "Appearance")
         adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(appearancePage), "engram-appearance-symbolic")
 
@@ -134,11 +169,12 @@ enum EngramDialogs {
 
         // ===== PAGE 2: EDITOR =====
         let editorPage = adw_preferences_page_new()!
+        adw_preferences_page_set_name(engram_as_adw_preferences_page(editorPage), "editor")
         adw_preferences_page_set_title(engram_as_adw_preferences_page(editorPage), "Editor")
         adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(editorPage), "engram-notes-symbolic")
 
         let typoGroup = adw_preferences_group_new()!
-        adw_preferences_group_set_title(engram_as_adw_preferences_group(typoGroup), "Typography & Markdown")
+        adw_preferences_group_set_title(engram_as_adw_preferences_group(typoGroup), "Typography &amp; Markdown")
 
         let markupList = engram_string_list_new_empty()!
         let markupModes = MarkupDisplayMode.allCases
@@ -209,16 +245,153 @@ enum EngramDialogs {
         adw_preferences_page_add(engram_as_adw_preferences_page(editorPage), engram_as_adw_preferences_group(typoGroup))
         adw_preferences_dialog_add(engram_as_adw_preferences_dialog(dialog), engram_as_adw_preferences_page(editorPage))
 
-        // ===== PAGE 3: SYNC & FOLDERS =====
+        // ===== PAGE 3: SYNC =====
         let syncPage = adw_preferences_page_new()!
+        adw_preferences_page_set_name(engram_as_adw_preferences_page(syncPage), "sync")
         adw_preferences_page_set_title(engram_as_adw_preferences_page(syncPage), "Sync")
         adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(syncPage), "engram-sync-symbolic")
 
+        // --- Group 1: Direct iCloud (CloudKit Web Services) ---
+        let icloudGroup = adw_preferences_group_new()!
+        adw_preferences_group_set_title(engram_as_adw_preferences_group(icloudGroup), "iCloud")
+        adw_preferences_group_set_description(
+            engram_as_adw_preferences_group(icloudGroup),
+            "Sync notes, tags, locked notes, and attachments directly with your Apple iCloud account."
+        )
+
+        let icloudAccountRow = adw_action_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(icloudAccountRow), "Apple Account")
+
+        let icloudSignedInInitial = !(prefs.cloudKitWebAuthToken ?? "").isEmpty
+        adw_action_row_set_subtitle(
+            engram_as_adw_action_row(icloudAccountRow),
+            icloudSignedInInitial ? "Signed in to iCloud" : "Not signed in"
+        )
+
+        let icloudAuthBtn = gtk_button_new_with_label(icloudSignedInInitial ? "Sign Out" : "Sign in with Apple ID")!
+        gtk_widget_set_valign(icloudAuthBtn, GTK_ALIGN_CENTER)
+        if !icloudSignedInInitial {
+            gtk_widget_add_css_class(icloudAuthBtn, "suggested-action")
+        }
+        adw_action_row_add_suffix(engram_as_adw_action_row(icloudAccountRow), icloudAuthBtn)
+
+        let apiTokenRow = adw_password_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(apiTokenRow), "CloudKit Web API Token")
+        if !prefs.cloudKitAPIToken.isEmpty {
+            gtk_editable_set_text(engram_as_editable(apiTokenRow), prefs.cloudKitAPIToken)
+        }
+        connectVoid(apiTokenRow, signal: "changed") {
+            prefs.cloudKitAPIToken = gtk_editable_get_text(engram_as_editable(apiTokenRow)).map { String(cString: $0) } ?? ""
+            onUpdatePreferences(prefs)
+        }
+
+        let envList = engram_string_list_new_empty()!
+        let envs = CloudKitWebEnvironment.allCases
+        for env in envs { gtk_string_list_append(envList, env.label) }
+        let envRow = adw_combo_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(envRow), "Environment")
+        adw_combo_row_set_model(engram_as_adw_combo_row(envRow), engram_as_list_model(rawPtr(envList)))
+        if let idx = envs.firstIndex(of: prefs.cloudKitEnvironment) {
+            adw_combo_row_set_selected(engram_as_adw_combo_row(envRow), guint(idx))
+        }
+        connectNotify(envRow, property: "selected") {
+            let idx = Int(adw_combo_row_get_selected(engram_as_adw_combo_row(envRow)))
+            if idx >= 0, idx < envs.count {
+                prefs.cloudKitEnvironment = envs[idx]
+                onUpdatePreferences(prefs)
+            }
+        }
+
+        let authState = ICloudAuthRowState(
+            isSignedIn: icloudSignedInInitial,
+            accountRow: icloudAccountRow,
+            authButton: icloudAuthBtn
+        )
+        connectVoid(dialog, signal: "closed") {
+            authState.dialogAlive = false
+        }
+        connectVoid(icloudAuthBtn, signal: "clicked") {
+            if authState.isSignedIn {
+                prefs.cloudKitWebAuthToken = nil
+                authState.apply(signedIn: false, statusMessage: "Not signed in")
+                onSignOutICloud()
+            } else {
+                prefs.cloudKitAPIToken = gtk_editable_get_text(engram_as_editable(apiTokenRow)).map { String(cString: $0) } ?? ""
+                onUpdatePreferences(prefs)
+                adw_action_row_set_subtitle(engram_as_adw_action_row(icloudAccountRow), "Connecting…")
+                onSignInICloud(prefs) { signedIn, statusMsg in
+                    onGTKMain {
+                        authState.apply(signedIn: signedIn, statusMessage: statusMsg)
+                    }
+                }
+            }
+        }
+
+        adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), icloudAccountRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), apiTokenRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(icloudGroup), envRow)
+        adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(icloudGroup))
+
+        // --- Group 2: WebDAV (Nextcloud / Self-Hosted + optional E2EE) ---
+        let webdavGroup = adw_preferences_group_new()!
+        adw_preferences_group_set_title(engram_as_adw_preferences_group(webdavGroup), "WebDAV")
+        adw_preferences_group_set_description(
+            engram_as_adw_preferences_group(webdavGroup),
+            "Sync with Nextcloud, OwnCloud, Synology, Fastmail, or any WebDAV server. Add a passphrase for end-to-end encryption."
+        )
+
+        let davURLRow = adw_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(davURLRow), "Server URL")
+        if !prefs.webDAVServerURL.isEmpty {
+            gtk_editable_set_text(engram_as_editable(davURLRow), prefs.webDAVServerURL)
+        }
+        connectVoid(davURLRow, signal: "changed") {
+            prefs.webDAVServerURL = gtk_editable_get_text(engram_as_editable(davURLRow)).map { String(cString: $0) } ?? ""
+            onUpdatePreferences(prefs)
+        }
+
+        let davUserRow = adw_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(davUserRow), "Username")
+        if !prefs.webDAVUsername.isEmpty {
+            gtk_editable_set_text(engram_as_editable(davUserRow), prefs.webDAVUsername)
+        }
+        connectVoid(davUserRow, signal: "changed") {
+            prefs.webDAVUsername = gtk_editable_get_text(engram_as_editable(davUserRow)).map { String(cString: $0) } ?? ""
+            onUpdatePreferences(prefs)
+        }
+
+        let davPassRow = adw_password_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(davPassRow), "Password")
+        if !prefs.webDAVPassword.isEmpty {
+            gtk_editable_set_text(engram_as_editable(davPassRow), prefs.webDAVPassword)
+        }
+        connectVoid(davPassRow, signal: "changed") {
+            prefs.webDAVPassword = gtk_editable_get_text(engram_as_editable(davPassRow)).map { String(cString: $0) } ?? ""
+            onUpdatePreferences(prefs)
+        }
+
+        let davE2EERow = adw_password_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(davE2EERow), "Encryption Passphrase (optional)")
+        if !prefs.webDAVEncryptionPassphrase.isEmpty {
+            gtk_editable_set_text(engram_as_editable(davE2EERow), prefs.webDAVEncryptionPassphrase)
+        }
+        connectVoid(davE2EERow, signal: "changed") {
+            prefs.webDAVEncryptionPassphrase = gtk_editable_get_text(engram_as_editable(davE2EERow)).map { String(cString: $0) } ?? ""
+            onUpdatePreferences(prefs)
+        }
+
+        adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davURLRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davUserRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davPassRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(webdavGroup), davE2EERow)
+        adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(webdavGroup))
+
+        // --- Group 3: Local & Folder Sync ---
         let syncGroup = adw_preferences_group_new()!
-        adw_preferences_group_set_title(engram_as_adw_preferences_group(syncGroup), "Folders & Cross-Device Sync")
+        adw_preferences_group_set_title(engram_as_adw_preferences_group(syncGroup), "Folders &amp; Vault Mirror")
         adw_preferences_group_set_description(
             engram_as_adw_preferences_group(syncGroup),
-            "Link a plain Markdown vault (Syncthing, Git, or Obsidian) or a Folder Sync directory."
+            "Link a plain Markdown folder (Obsidian, Syncthing, or Git) or exchange snapshots through a shared folder."
         )
 
         let vaultRow = adw_action_row_new()!
@@ -283,6 +456,12 @@ enum EngramDialogs {
             onUpdatePreferences(prefs)
         }
 
+        adw_preferences_group_add(engram_as_adw_preferences_group(syncGroup), vaultRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(syncGroup), folderSyncRow)
+        adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(syncGroup))
+
+        // --- Group 4: Sync Status & Action ---
+        let statusGroup = adw_preferences_group_new()!
         let syncNowRow = adw_action_row_new()!
         adw_preferences_row_set_title(engram_as_adw_preferences_row(syncNowRow), "Sync Status")
         adw_action_row_set_subtitle(engram_as_adw_action_row(syncNowRow), lastSyncSummary.isEmpty ? "Ready" : lastSyncSummary)
@@ -290,18 +469,18 @@ enum EngramDialogs {
         gtk_widget_set_valign(syncNowBtn, GTK_ALIGN_CENTER)
         gtk_widget_add_css_class(syncNowBtn, "suggested-action")
         connectVoid(syncNowBtn, signal: "clicked") {
+            onUpdatePreferences(prefs)
             onSyncNow()
         }
         adw_action_row_add_suffix(engram_as_adw_action_row(syncNowRow), syncNowBtn)
+        adw_preferences_group_add(engram_as_adw_preferences_group(statusGroup), syncNowRow)
+        adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(statusGroup))
 
-        adw_preferences_group_add(engram_as_adw_preferences_group(syncGroup), vaultRow)
-        adw_preferences_group_add(engram_as_adw_preferences_group(syncGroup), folderSyncRow)
-        adw_preferences_group_add(engram_as_adw_preferences_group(syncGroup), syncNowRow)
-        adw_preferences_page_add(engram_as_adw_preferences_page(syncPage), engram_as_adw_preferences_group(syncGroup))
         adw_preferences_dialog_add(engram_as_adw_preferences_dialog(dialog), engram_as_adw_preferences_page(syncPage))
 
         // ===== PAGE 4: VAULT & BACKUP =====
         let vaultPage = adw_preferences_page_new()!
+        adw_preferences_page_set_name(engram_as_adw_preferences_page(vaultPage), "vault")
         adw_preferences_page_set_title(engram_as_adw_preferences_page(vaultPage), "Vault")
         adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(vaultPage), "engram-locked-symbolic")
 
@@ -350,7 +529,7 @@ enum EngramDialogs {
         adw_preferences_page_add(engram_as_adw_preferences_page(vaultPage), engram_as_adw_preferences_group(pwGroup))
 
         let backupGroup = adw_preferences_group_new()!
-        adw_preferences_group_set_title(engram_as_adw_preferences_group(backupGroup), "Import & Backup")
+        adw_preferences_group_set_title(engram_as_adw_preferences_group(backupGroup), "Import &amp; Backup")
 
         let importRow = adw_action_row_new()!
         adw_preferences_row_set_title(engram_as_adw_preferences_row(importRow), "Import Markdown Folder")
@@ -397,6 +576,77 @@ enum EngramDialogs {
         adw_preferences_page_add(engram_as_adw_preferences_page(vaultPage), engram_as_adw_preferences_group(backupGroup))
         adw_preferences_dialog_add(engram_as_adw_preferences_dialog(dialog), engram_as_adw_preferences_page(vaultPage))
 
+        if let initialPage {
+            adw_preferences_dialog_set_visible_page_name(engram_as_adw_preferences_dialog(dialog), initialPage)
+        }
+        adw_dialog_present(dialog, parent)
+    }
+
+    // MARK: - Apple ID Web Auth Sheet (Direct CloudKit Web Services)
+
+    private final class AuthURICaptureBox {
+        var didCapture = false
+        let onURL: (String) -> Void
+        init(_ onURL: @escaping (String) -> Void) { self.onURL = onURL }
+    }
+
+    static func presentAppleIDSignIn(
+        parent: UnsafeMutablePointer<GtkWidget>,
+        redirectURL: URL,
+        onTokenCaptured: @escaping (String) -> Void,
+        onCancelled: @escaping () -> Void = {}
+    ) {
+        let dialog = adw_dialog_new()!
+        adw_dialog_set_title(dialog, "Sign in with Apple ID")
+        adw_dialog_set_content_width(dialog, 500)
+        adw_dialog_set_content_height(dialog, 640)
+
+        let toolbarView = adw_toolbar_view_new()!
+        let headerBar = adw_header_bar_new()!
+        adw_toolbar_view_add_top_bar(engram_as_adw_toolbar_view(toolbarView), headerBar)
+
+        let webView = engram_webkit_view_new()!
+        gtk_widget_set_hexpand(webView, 1)
+        gtk_widget_set_vexpand(webView, 1)
+        adw_toolbar_view_set_content(engram_as_adw_toolbar_view(toolbarView), webView)
+
+        let box = AuthURICaptureBox { uriStr in
+            guard let url = URL(string: uriStr),
+                  let token = CloudKitWebSyncAdapter.extractWebAuthToken(from: url) else {
+                return
+            }
+            _ = adw_dialog_close(dialog)
+            onTokenCaptured(token)
+        }
+        let rawBox = Unmanaged.passRetained(box as AnyObject).toOpaque()
+        engram_webkit_connect_auth_callback(
+            webView,
+            { cUri, ctx in
+                guard let cUri, let ctx else { return }
+                let b = Unmanaged<AnyObject>.fromOpaque(ctx).takeUnretainedValue() as! AuthURICaptureBox
+                guard !b.didCapture else { return }
+                let uri = String(cString: cUri)
+                if let url = URL(string: uri),
+                   CloudKitWebSyncAdapter.extractWebAuthToken(from: url) != nil {
+                    b.didCapture = true
+                    b.onURL(uri)
+                }
+            },
+            rawBox,
+            { ctx in
+                guard let ctx else { return }
+                Unmanaged<AnyObject>.fromOpaque(ctx).release()
+            }
+        )
+
+        connectVoid(dialog, signal: "closed") {
+            if !box.didCapture {
+                onCancelled()
+            }
+        }
+
+        engram_webkit_load_uri(webView, redirectURL.absoluteString)
+        adw_dialog_set_child(dialog, toolbarView)
         adw_dialog_present(dialog, parent)
     }
 

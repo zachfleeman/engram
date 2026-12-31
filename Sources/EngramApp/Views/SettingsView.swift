@@ -538,6 +538,7 @@ struct SettingsView: View {
                     Spacer()
 
                     if (preferences.syncMode == .icloud && iCloudEntitled)
+                        || preferences.syncMode == .webdav
                         || preferences.syncMode == .linkedFolder
                         || preferences.syncMode == .folderSync {
                         if isSyncing || (preferences.syncMode == .icloud && store.cloudKitStatus == .syncing) {
@@ -547,7 +548,7 @@ struct SettingsView: View {
                             Button("Sync Now") {
                                 runManualSync()
                             }
-                            .disabled(preferences.syncMode != .icloud && activeSyncFolderPath.isEmpty)
+                            .disabled(syncNowDisabled)
                         }
                     }
                 }
@@ -567,7 +568,28 @@ struct SettingsView: View {
                     }
                 }
 
-                if preferences.syncMode == .linkedFolder {
+                if preferences.syncMode == .webdav {
+                    LabeledContent("Server URL") {
+                        TextField("https://cloud.example.com/dav/Engram", text: $preferences.webDAVServerURL)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    }
+                    LabeledContent("Username") {
+                        TextField("Optional", text: $preferences.webDAVUsername)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    }
+                    LabeledContent("Password") {
+                        SecureField("Optional", text: $preferences.webDAVPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    }
+                    LabeledContent("Passphrase") {
+                        SecureField("Optional E2EE passphrase", text: $preferences.webDAVPassphrase)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    }
+                } else if preferences.syncMode == .linkedFolder {
                     folderPickerRow(path: $preferences.linkedVaultPath) {
                         Task { await store.configureSyncTransport(mode: .linkedFolder) }
                     }
@@ -607,6 +629,15 @@ struct SettingsView: View {
         }
     }
 
+    private var syncNowDisabled: Bool {
+        switch preferences.syncMode {
+        case .icloud: false
+        case .webdav: preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .linkedFolder, .folderSync: activeSyncFolderPath.isEmpty
+        case .none: true
+        }
+    }
+
     @ViewBuilder
     private func syncStatusIcon(iCloudEntitled: Bool) -> some View {
         switch preferences.syncMode {
@@ -616,6 +647,17 @@ struct SettingsView: View {
         case .icloud:
             Image(systemName: iCloudEntitled ? "checkmark.icloud.fill" : "exclamationmark.icloud")
                 .foregroundStyle(iCloudEntitled ? Color.accentColor : Color.orange)
+        case .webdav:
+            if !syncStatusText.isEmpty && syncStatusText.hasPrefix("Couldn't") {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            } else if preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Image(systemName: "externaldrive.badge.icloud")
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            }
         case .linkedFolder, .folderSync:
             if !syncStatusText.isEmpty && syncStatusText.hasPrefix("Couldn't") {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -644,6 +686,13 @@ struct SettingsView: View {
             case .accountUnavailable: return "iCloud account unavailable"
             case .error: return "iCloud sync error"
             }
+        case .webdav:
+            if isSyncing { return "Syncing with WebDAV…" }
+            if !syncStatusText.isEmpty && syncStatusText.hasPrefix("Couldn't") { return syncStatusText }
+            if preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Enter a WebDAV server URL"
+            }
+            return "WebDAV Sync is active"
         case .linkedFolder, .folderSync:
             if isSyncing { return "Syncing…" }
             if !syncStatusText.isEmpty && syncStatusText.hasPrefix("Couldn't") { return syncStatusText }
@@ -674,6 +723,16 @@ struct SettingsView: View {
             case let .error(msg):
                 return msg
             }
+        case .webdav:
+            if let lastSyncedDate {
+                return "Last synced \(lastSyncedDate.formatted(.relative(presentation: .named)))"
+            }
+            let url = preferences.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if url.isEmpty {
+                return "Configure Nextcloud, OwnCloud, Synology, or any WebDAV endpoint below."
+            }
+            let e2ee = !preferences.webDAVPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return e2ee ? "End-to-end encrypted · \(url)" : url
         case .linkedFolder, .folderSync:
             if let lastSyncedDate {
                 return "Last synced \(lastSyncedDate.formatted(.relative(presentation: .named)))"
@@ -691,6 +750,8 @@ struct SettingsView: View {
             return "Notes stay in your local Engram library."
         case .icloud:
             return "Notes, tags, and attachments sync privately through your iCloud account."
+        case .webdav:
+            return "Syncs with Nextcloud, OwnCloud, Synology, Fastmail, or any WebDAV server. Add a passphrase for client-side end-to-end encryption."
         case .linkedFolder:
             return "Mirrors plain Markdown files two-way with a folder on disk, compatible with Obsidian vaults."
         case .folderSync:
@@ -747,6 +808,8 @@ struct SettingsView: View {
         Task {
             if preferences.syncMode == .icloud {
                 await store.onSyncCloudKitNow?()
+            } else if preferences.syncMode == .webdav {
+                await store.syncWebDAVNow()
             } else if preferences.syncMode == .linkedFolder {
                 await store.syncLinkedVaultNow()
             } else if preferences.syncMode == .folderSync {
