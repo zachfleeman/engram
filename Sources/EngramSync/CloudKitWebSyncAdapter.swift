@@ -42,6 +42,7 @@ public struct CloudKitWebSyncReport: Sendable, Equatable {
     public var tagsSynced: Int = 0
     public var blobsSynced: Int = 0
     public var vaultKeysSynced: Int = 0
+    public var pulledNoteIDs: Set<String> = []
 
     public init(
         pulled: Int = 0,
@@ -49,7 +50,8 @@ public struct CloudKitWebSyncReport: Sendable, Equatable {
         conflictsCreated: Int = 0,
         tagsSynced: Int = 0,
         blobsSynced: Int = 0,
-        vaultKeysSynced: Int = 0
+        vaultKeysSynced: Int = 0,
+        pulledNoteIDs: Set<String> = []
     ) {
         self.pulled = pulled
         self.pushed = pushed
@@ -57,6 +59,11 @@ public struct CloudKitWebSyncReport: Sendable, Equatable {
         self.tagsSynced = tagsSynced
         self.blobsSynced = blobsSynced
         self.vaultKeysSynced = vaultKeysSynced
+        self.pulledNoteIDs = pulledNoteIDs
+    }
+
+    public var hasChanges: Bool {
+        pulled > 0 || pushed > 0 || conflictsCreated > 0 || tagsSynced > 0 || blobsSynced > 0 || vaultKeysSynced > 0
     }
 }
 
@@ -68,6 +75,7 @@ public enum CloudKitWebAuthStatus: Sendable, Equatable {
 public enum CloudKitWebError: Error, LocalizedError, Sendable, Equatable {
     case missingAPIToken
     case signInRequired(redirectURL: URL)
+    case rateLimited(retryAfterSeconds: Int)
     case httpError(statusCode: Int, message: String)
     case invalidResponse(String)
 
@@ -77,6 +85,8 @@ public enum CloudKitWebError: Error, LocalizedError, Sendable, Equatable {
             return "CloudKit Web API Token is required. Create one in Apple CloudKit Console under API Tokens."
         case .signInRequired:
             return "Sign in with your Apple ID to connect iCloud sync."
+        case let .rateLimited(seconds):
+            return "iCloud rate limited — retrying in \(seconds)s."
         case let .httpError(code, msg):
             return "iCloud Web Services error (\(code)): \(msg)"
         case let .invalidResponse(msg):
@@ -91,12 +101,20 @@ public protocol CloudKitWebHTTPClient: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, Int)
 }
 
-public struct URLSessionCloudKitHTTPClient: CloudKitWebHTTPClient {
-    public init() {}
+public final class URLSessionCloudKitHTTPClient: CloudKitWebHTTPClient, @unchecked Sendable {
+    private let session: URLSession
+
+    public init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 45
+        cfg.httpMaximumConnectionsPerHost = 2
+        self.session = URLSession(configuration: cfg)
+    }
 
     public func send(_ request: URLRequest) async throws -> (Data, Int) {
         try await withCheckedThrowingContinuation { continuation in
-            let task = URLSession.shared.dataTask(with: request) { data, response, error in
+            let task = session.dataTask(with: request) { data, response, error in
                 if let error {
                     continuation.resume(throwing: error)
                     return
@@ -121,6 +139,7 @@ public actor CloudKitWebSyncAdapter {
     public var config: CloudKitWebConfig
     private let http: CloudKitWebHTTPClient
     private let deviceID: String
+    private var zoneEnsured = false
 
     public init(
         config: CloudKitWebConfig,
@@ -158,6 +177,16 @@ public actor CloudKitWebSyncAdapter {
             throw CloudKitWebError.httpError(statusCode: 421, message: "Apple ID sign-in required.")
         }
 
+        if status == 429 || status == 503 {
+            let retryAfter: Int = {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let secs = obj["retryAfter"] as? Int, secs > 0 {
+                    return secs
+                }
+                return 30
+            }()
+            throw CloudKitWebError.rateLimited(retryAfterSeconds: retryAfter)
+        }
         guard (200..<300).contains(status) else {
             throw CloudKitWebError.httpError(statusCode: status, message: extractServerError(data))
         }
@@ -196,13 +225,21 @@ public actor CloudKitWebSyncAdapter {
             throw CloudKitWebError.missingAPIToken
         }
 
-        // Ensure zone exists before reading/writing
-        try await ensureZoneExists()
+        // Ensure zone exists once per container/data directory (avoids an extra round-trip on every poll)
+        let zoneFlagURL = engine.dataDirectory.appendingPathComponent("cloudkit_web_zone_ready.flag")
+        if !zoneEnsured && !FileManager.default.fileExists(atPath: zoneFlagURL.path) {
+            try await ensureZoneExists()
+            zoneEnsured = true
+            try? Data("1".utf8).write(to: zoneFlagURL, options: [.atomic])
+        } else {
+            zoneEnsured = true
+        }
 
         var report = CloudKitWebSyncReport()
         let syncTokenURL = engine.dataDirectory.appendingPathComponent("cloudkit_web_sync_token.txt")
         let changeTagsURL = engine.dataDirectory.appendingPathComponent("cloudkit_web_changetags.json")
         var changeTags = loadChangeTags(from: changeTagsURL)
+        let initialChangeTags = changeTags
 
         // 1. Pull incremental changes from EngramZone
         let currentSyncToken = (try? String(contentsOf: syncTokenURL, encoding: .utf8))?
@@ -214,12 +251,13 @@ public actor CloudKitWebSyncAdapter {
             changeTags: &changeTags
         )
         report.pulled = pullResult.pulled
+        report.pulledNoteIDs = pullResult.pulledNoteIDs
         report.conflictsCreated = pullResult.conflictsCreated
         report.tagsSynced = pullResult.tagsSynced
         report.blobsSynced = pullResult.blobsSynced
         report.vaultKeysSynced = pullResult.vaultKeysSynced
 
-        if let nextToken = pullResult.nextSyncToken, !nextToken.isEmpty {
+        if let nextToken = pullResult.nextSyncToken, !nextToken.isEmpty, nextToken != currentSyncToken {
             try? Data(nextToken.utf8).write(to: syncTokenURL, options: [.atomic])
         }
 
@@ -295,17 +333,28 @@ public actor CloudKitWebSyncAdapter {
             }
         }
 
-        // 4. Push local tags with custom icon or pinned status
+        // 4. Push local tags with custom icon or pinned status (diffed against sync_base so idle polls do zero work)
+        let tagBaseMap = (try? await engine.reader.fetchAllSyncBaseMetadata(remote: Self.remoteName, entityKind: "tag")) ?? [:]
         let localTags = (try? await engine.reader.listTags()) ?? []
         for tagInfo in localTags where tagInfo.pinned || (tagInfo.icon != nil && !tagInfo.icon!.isEmpty) {
-            let recName = "tag:\(tagInfo.path.lowercased())"
+            let lower = tagInfo.path.lowercased()
+            let recName = "tag:\(lower)"
+            let sig = "\(tagInfo.path)|\(tagInfo.pinned ? 1 : 0)|\(tagInfo.icon ?? "")"
+            if tagBaseMap[lower] == sig {
+                continue
+            }
             if let savedTag = try await pushTag(tagInfo, changeTag: changeTags[recName]) {
                 changeTags[recName] = savedTag
                 report.tagsSynced += 1
+                try? await engine.writer.saveSyncBaseMetadata(
+                    remote: Self.remoteName, entityKind: "tag", entityID: lower, baseMeta: sig
+                )
             }
         }
 
-        saveChangeTags(changeTags, to: changeTagsURL)
+        if changeTags != initialChangeTags {
+            saveChangeTags(changeTags, to: changeTagsURL)
+        }
         return report
     }
 
@@ -327,13 +376,14 @@ public actor CloudKitWebSyncAdapter {
         engine: EngramEngine,
         initialSyncToken: String?,
         changeTags: inout [String: String]
-    ) async throws -> (pulled: Int, conflictsCreated: Int, tagsSynced: Int, blobsSynced: Int, vaultKeysSynced: Int, remoteNoteIDs: Set<String>, nextSyncToken: String?) {
+    ) async throws -> (pulled: Int, conflictsCreated: Int, tagsSynced: Int, blobsSynced: Int, vaultKeysSynced: Int, remoteNoteIDs: Set<String>, pulledNoteIDs: Set<String>, nextSyncToken: String?) {
         var pulled = 0
         var conflicts = 0
         var tagsSynced = 0
         var blobsSynced = 0
         var vaultKeysSynced = 0
         var remoteNoteIDs = Set<String>()
+        var pulledNoteIDs = Set<String>()
         var syncToken = initialSyncToken
         var moreComing = true
         var safetyPages = 0
@@ -417,6 +467,7 @@ public actor CloudKitWebSyncAdapter {
                                 )
                                 engine.emit(.notesChanged([w.id]))
                                 pulled += 1
+                                pulledNoteIDs.insert(w.id)
                             }
                             if let conflict = result.conflictCopy {
                                 try? await engine.writer.applyRemoteNoteState(
@@ -429,6 +480,7 @@ public actor CloudKitWebSyncAdapter {
                                     conflictOf: conflict.conflictOf, fieldVersions: conflict.fieldVersions
                                 )
                                 engine.emit(.notesChanged([conflict.id]))
+                                pulledNoteIDs.insert(conflict.id)
                                 conflicts += 1
                             }
                         }
@@ -506,7 +558,7 @@ public actor CloudKitWebSyncAdapter {
             }
         }
 
-        return (pulled, conflicts, tagsSynced, blobsSynced, vaultKeysSynced, remoteNoteIDs, syncToken)
+        return (pulled, conflicts, tagsSynced, blobsSynced, vaultKeysSynced, remoteNoteIDs, pulledNoteIDs, syncToken)
     }
 
     private static let starterNoteIDs: Set<String> = [
@@ -821,6 +873,16 @@ public actor CloudKitWebSyncAdapter {
                 throw CloudKitWebError.signInRequired(redirectURL: redirURL)
             }
             throw CloudKitWebError.httpError(statusCode: 421, message: "Apple ID sign-in expired. Please sign in again.")
+        }
+        if status == 429 || status == 503 {
+            let retryAfter: Int = {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let secs = obj["retryAfter"] as? Int, secs > 0 {
+                    return secs
+                }
+                return 30
+            }()
+            throw CloudKitWebError.rateLimited(retryAfterSeconds: retryAfter)
         }
         guard (200..<300).contains(status) else {
             throw CloudKitWebError.httpError(statusCode: status, message: extractServerError(data))

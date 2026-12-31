@@ -40,6 +40,10 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private var lastSyncSummary: String = ""
     private var isSyncRunning: Bool = false
     private var lastSyncDate: Date = .distantPast
+    private var consecutiveSyncErrors: Int = 0
+    private var rateLimitUntil: Date = .distantPast
+    private var cachedCloudKitAdapter: CloudKitWebSyncAdapter? = nil
+    private var cachedCloudKitConfig: CloudKitWebConfig? = nil
     private var syncPollTimerID: guint = 0
     private var debouncedSyncTimerID: guint = 0
     private var lastInteractionDate: Date = Date()
@@ -141,17 +145,19 @@ final class EngramLinuxApplication: @unchecked Sendable {
             self?.persistGeometry()
         }
 
-        // Pull latest changes when returning focus to the window (matching macOS/iOS)
+        // Pull latest changes immediately when returning focus to the window (matching macOS/iOS)
         connectNotify(window, property: "is-active") { [weak self] in
             guard let self else { return }
             if gtk_window_is_active(engram_as_window(self.window)) != 0 {
                 self.lastInteractionDate = Date()
                 if self.preferences.isActiveSyncConfigured,
                    !self.isSyncRunning,
-                   Date().timeIntervalSince(self.lastSyncDate) >= 15 {
+                   Date() >= self.rateLimitUntil,
+                   Date().timeIntervalSince(self.lastSyncDate) >= 2 {
                     self.runSyncNow(showToast: false)
                 }
             }
+            self.rescheduleBackgroundSync()
         }
 
         wireCallbacks()
@@ -201,11 +207,37 @@ final class EngramLinuxApplication: @unchecked Sendable {
         }
     }
 
+    private func nextSyncPollIntervalMs() -> UInt32 {
+        let isFocused = (window != nil) && (gtk_window_is_active(engram_as_window(window)) != 0)
+        if consecutiveSyncErrors > 0 {
+            let backoffSec = min(120, 15 * (1 << min(consecutiveSyncErrors - 1, 3)))
+            return UInt32(backoffSec * 1000)
+        }
+        switch preferences.syncMode {
+        case .icloud:
+            // Fast adaptive incremental delta polling: ~150B HTTP/2 keep-alive check every 3.5s while focused
+            return isFocused ? 3_500 : 15_000
+        case .webdav, .linkedFolder, .folderSync:
+            return isFocused ? 15_000 : 60_000
+        case .none:
+            return 60_000
+        }
+    }
+
+    private func rescheduleBackgroundSync() {
+        if syncPollTimerID != 0 {
+            g_source_remove(syncPollTimerID)
+            syncPollTimerID = 0
+        }
+        scheduleNextBackgroundSync()
+    }
+
     private func scheduleNextBackgroundSync() {
-        syncPollTimerID = scheduleGTKTimeout(ms: 60_000) { [weak self] in
+        let interval = nextSyncPollIntervalMs()
+        syncPollTimerID = scheduleGTKTimeout(ms: interval) { [weak self] in
             guard let self else { return }
             self.syncPollTimerID = 0
-            if self.preferences.isActiveSyncConfigured && !self.isSyncRunning {
+            if self.preferences.isActiveSyncConfigured && !self.isSyncRunning && Date() >= self.rateLimitUntil {
                 self.runSyncNow(showToast: false)
             }
             self.scheduleNextBackgroundSync()
@@ -235,10 +267,12 @@ final class EngramLinuxApplication: @unchecked Sendable {
             g_source_remove(debouncedSyncTimerID)
             debouncedSyncTimerID = 0
         }
-        debouncedSyncTimerID = scheduleGTKTimeout(ms: 2_500) { [weak self] in
+        // Push edits quickly (~0.5s) so Apple immediately fires native APNs pushes to iPhone/Mac
+        let delayMs: UInt32 = (preferences.syncMode == .icloud) ? 500 : 1_500
+        debouncedSyncTimerID = scheduleGTKTimeout(ms: delayMs) { [weak self] in
             guard let self else { return }
             self.debouncedSyncTimerID = 0
-            if self.preferences.isActiveSyncConfigured && !self.isSyncRunning {
+            if self.preferences.isActiveSyncConfigured && !self.isSyncRunning && Date() >= self.rateLimitUntil {
                 self.runSyncNow(showToast: false)
             }
         }
@@ -1330,6 +1364,16 @@ final class EngramLinuxApplication: @unchecked Sendable {
         showToast("Signed out of iCloud")
     }
 
+    private func cloudKitAdapter(for cfg: CloudKitWebConfig) -> CloudKitWebSyncAdapter {
+        if let existing = cachedCloudKitAdapter, cachedCloudKitConfig == cfg {
+            return existing
+        }
+        let fresh = CloudKitWebSyncAdapter(config: cfg, deviceID: "linux-engram")
+        cachedCloudKitAdapter = fresh
+        cachedCloudKitConfig = cfg
+        return fresh
+    }
+
     private func runSyncNow(showToast shouldToast: Bool) {
         guard preferences.isActiveSyncConfigured else {
             if shouldToast {
@@ -1340,15 +1384,27 @@ final class EngramLinuxApplication: @unchecked Sendable {
         guard !isSyncRunning else { return }
         isSyncRunning = true
 
-        editor.flushPendingSave()
-        sidebar.setSyncStatus("Syncing…")
+        if shouldToast {
+            editor.flushPendingSave()
+            sidebar.setSyncStatus("Syncing…")
+        }
         let eng = engine!
         let snapshotPrefs = preferences
+        let reusedCKAdapter: CloudKitWebSyncAdapter? = (snapshotPrefs.syncMode == .icloud)
+            ? cloudKitAdapter(for: CloudKitWebConfig(
+                apiToken: snapshotPrefs.effectiveCloudKitAPIToken,
+                webAuthToken: snapshotPrefs.cloudKitWebAuthToken,
+                environment: snapshotPrefs.cloudKitEnvironment
+            ))
+            : nil
 
         Task {
             var summary = ""
+            var hadChanges = false
+            var pulledNoteIDs: Set<String> = []
             var errorText: String? = nil
             var expiredICloudSession = false
+            var retryAfterSec: Int? = nil
 
             // Strictly one mutually-exclusive sync transport per library
             switch snapshotPrefs.syncMode {
@@ -1356,20 +1412,21 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 break
 
             case .icloud:
-                do {
-                    let cfg = CloudKitWebConfig(
-                        apiToken: snapshotPrefs.effectiveCloudKitAPIToken,
-                        webAuthToken: snapshotPrefs.cloudKitWebAuthToken,
-                        environment: snapshotPrefs.cloudKitEnvironment
-                    )
-                    let adapter = CloudKitWebSyncAdapter(config: cfg, deviceID: "linux-engram")
-                    let report = try await adapter.sync(engine: eng)
-                    summary = "iCloud ↓\(report.pulled) ↑\(report.pushed)"
-                } catch CloudKitWebError.signInRequired {
-                    expiredICloudSession = true
-                    errorText = "iCloud session expired — sign in again in Preferences"
-                } catch {
-                    errorText = "iCloud: \(error.localizedDescription)"
+                if let adapter = reusedCKAdapter {
+                    do {
+                        let report = try await adapter.sync(engine: eng)
+                        hadChanges = report.hasChanges
+                        pulledNoteIDs = report.pulledNoteIDs
+                        summary = "iCloud ↓\(report.pulled) ↑\(report.pushed)"
+                    } catch CloudKitWebError.signInRequired {
+                        expiredICloudSession = true
+                        errorText = "iCloud session expired — sign in again in Preferences"
+                    } catch let CloudKitWebError.rateLimited(secs) {
+                        retryAfterSec = secs
+                        errorText = "iCloud rate limited — backing off \(secs)s"
+                    } catch {
+                        errorText = "iCloud: \(error.localizedDescription)"
+                    }
                 }
 
             case .webdav:
@@ -1383,6 +1440,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     )
                     let adapter = WebDAVSyncAdapter(config: cfg, deviceID: "linux-engram")
                     let report = try await adapter.sync(engine: eng)
+                    hadChanges = (report.pulled > 0 || report.pushed > 0 || report.conflictsCreated > 0 || report.blobsSynced > 0)
                     summary = "WebDAV ↓\(report.pulled) ↑\(report.pushed)"
                 } catch {
                     errorText = "WebDAV: \(error.localizedDescription)"
@@ -1393,7 +1451,10 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     do {
                         let mirror = VaultMirrorAdapter(vaultURL: URL(fileURLWithPath: vaultPath, isDirectory: true))
                         let report = try await mirror.sync(engine: eng)
-                        summary = "Linked Folder ↓\(report.imported + report.updatedFromDisk) ↑\(report.exported + report.updatedToDisk)"
+                        let pulled = report.imported + report.updatedFromDisk
+                        let pushed = report.exported + report.updatedToDisk
+                        hadChanges = (pulled > 0 || pushed > 0)
+                        summary = "Linked Folder ↓\(pulled) ↑\(pushed)"
                     } catch {
                         errorText = "Linked Folder: \(error.localizedDescription)"
                     }
@@ -1404,6 +1465,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
                     do {
                         let adapter = try FolderSyncAdapter(rootURL: URL(fileURLWithPath: syncPath, isDirectory: true))
                         let report = try await adapter.syncPersisted(engine: eng)
+                        hadChanges = (report.pulled > 0 || report.pushed > 0 || report.conflictsCreated > 0 || report.blobsSynced > 0)
                         summary = "Folder Sync ↓\(report.pulled) ↑\(report.pushed)"
                     } catch {
                         errorText = "Folder Sync: \(error.localizedDescription)"
@@ -1412,8 +1474,11 @@ final class EngramLinuxApplication: @unchecked Sendable {
             }
 
             let finalSummary = summary
+            let finalHadChanges = hadChanges
+            let finalPulledIDs = pulledNoteIDs
             let finalError = errorText
             let clearToken = expiredICloudSession
+            let finalRetryAfter = retryAfterSec
 
             onGTKMain { [weak self = self] in
                 guard let self else { return }
@@ -1422,18 +1487,31 @@ final class EngramLinuxApplication: @unchecked Sendable {
                 if clearToken {
                     self.preferences.cloudKitWebAuthToken = nil
                     self.preferences.save()
+                    self.cachedCloudKitAdapter = nil
                 }
-                if !finalSummary.isEmpty {
-                    self.lastSyncSummary = finalSummary
-                    self.refreshLibrary(selectNoteID: self.activeNote?.id)
+                if let secs = finalRetryAfter {
+                    self.rateLimitUntil = Date().addingTimeInterval(Double(secs))
                 }
                 if let finalError, !finalError.isEmpty {
+                    self.consecutiveSyncErrors += 1
                     self.sidebar.setSyncStatus("Sync error")
                     if shouldToast || clearToken {
                         self.showToast("Sync issue: \(finalError)")
                     }
                 } else {
+                    self.consecutiveSyncErrors = 0
                     self.sidebar.setSyncStatus("Synced")
+                    if !finalSummary.isEmpty {
+                        self.lastSyncSummary = finalSummary
+                    }
+                    if finalHadChanges {
+                        let activeID = self.activeNote?.id
+                        self.refreshLibrary(selectNoteID: activeID)
+                        // Reload the currently open note immediately if a remote edit updated it
+                        if let activeID, finalPulledIDs.contains(activeID) {
+                            self.openNote(id: activeID, focusEditor: false)
+                        }
+                    }
                     if shouldToast && !finalSummary.isEmpty {
                         self.showToast("Sync complete: \(finalSummary)")
                     }
