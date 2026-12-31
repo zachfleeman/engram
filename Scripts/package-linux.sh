@@ -73,7 +73,11 @@ if [ -z "${DISTRO}" ]; then
 fi
 
 # Include user-local Swift toolchain paths if present
-for p in "${HOME}/.local/share/swiftly/bin" "${HOME}/.local/share/swift/usr/bin"; do
+if [ -f "${HOME}/.local/share/swiftly/env.sh" ]; then
+    # shellcheck disable=SC1091
+    . "${HOME}/.local/share/swiftly/env.sh"
+fi
+for p in "${HOME}/.local/bin" "${HOME}/.local/share/swiftly/bin" "${HOME}/.local/share/swift/usr/bin"; do
     if [ -d "${p}" ]; then
         export PATH="${p}:${PATH}"
     fi
@@ -87,18 +91,20 @@ fi
 
 # Resolve actual Swift toolchain root (handles swiftly shims and direct installs)
 SWIFT_LIB_DIR=""
-if [ -d "${HOME}/.local/share/swift/usr/lib/swift/linux" ]; then
+if command -v swiftly >/dev/null 2>&1; then
+    TC_LOC="$(swiftly use --print-location 2>/dev/null || true)"
+    if [ -n "${TC_LOC}" ] && [ -d "${TC_LOC}/usr/lib/swift/linux" ]; then
+        SWIFT_LIB_DIR="${TC_LOC}/usr/lib/swift/linux"
+    fi
+fi
+if [ -z "${SWIFT_LIB_DIR}" ] && [ -d "${HOME}/.local/share/swift/usr/lib/swift/linux" ]; then
     SWIFT_LIB_DIR="${HOME}/.local/share/swift/usr/lib/swift/linux"
-else
+fi
+if [ -z "${SWIFT_LIB_DIR}" ]; then
     SWIFTC_REAL="$(readlink -f "${SWIFTC_BIN}")"
     CANDIDATE="$(cd "$(dirname "${SWIFTC_REAL}")/.." && pwd)/lib/swift/linux"
     if [ -d "${CANDIDATE}" ]; then
         SWIFT_LIB_DIR="${CANDIDATE}"
-    elif command -v swiftly >/dev/null 2>&1; then
-        TC_LOC="$(swiftly use --print-location 2>/dev/null || true)"
-        if [ -n "${TC_LOC}" ] && [ -d "${TC_LOC}/usr/lib/swift/linux" ]; then
-            SWIFT_LIB_DIR="${TC_LOC}/usr/lib/swift/linux"
-        fi
     fi
 fi
 

@@ -58,7 +58,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel git curl tar zstd sudo \
             gtk4 libadwaita webkitgtk-6.0 sqlite openssl zlib libxml2 libsecret procps-ng \
-            pkgconf python
+            pkgconf python libedit ncurses
           useradd -m -s /bin/bash builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
 
@@ -71,21 +71,23 @@ jobs:
       - name: Cache Swift toolchain (Arch)
         uses: actions/cache@v4
         with:
-          path: /home/builder/.local/share/swiftly
-          key: swiftly-arch-x86_64-v1
+          path: |
+            /home/builder/.local/share/swiftly
+            /home/builder/.local/bin
+          key: swiftly-arch-x86_64-v2
 
       - name: Install Swift 6 toolchain via swiftly
         run: |
           su - builder -c '
             set -euo pipefail
-            if [ ! -x "$HOME/.local/share/swiftly/bin/swift" ]; then
+            if [ ! -f "$HOME/.local/share/swiftly/env.sh" ]; then
               TMP="$(mktemp -d)"
               curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
               tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
               "$TMP/swiftly" init --assume-yes --platform ubuntu24.04
               rm -rf "$TMP"
             fi
-            export PATH="$HOME/.local/share/swiftly/bin:$PATH"
+            . "$HOME/.local/share/swiftly/env.sh"
             swift --version
           '
 
@@ -96,7 +98,7 @@ jobs:
         run: |
           su - builder -c "
             set -euo pipefail
-            export PATH=\"\$HOME/.local/share/swiftly/bin:\$PATH\"
+            . \"\$HOME/.local/share/swiftly/env.sh\"
             cd \"${GITHUB_WORKSPACE}\"
             swift test
             ./Scripts/package-linux.sh \"${VERSION}\" --distro arch --formats tar,arch --repo \"${REPO}\"
@@ -127,16 +129,32 @@ jobs:
             libsqlite3-dev libssl-dev zlib1g-dev libcurl4-openssl-dev libxml2-dev \
             libsecret-tools pkg-config desktop-file-utils
 
-      - name: Setup Swift 6
-        uses: swift-actions/setup-swift@v2
+      - name: Cache Swift toolchain (Ubuntu)
+        uses: actions/cache@v4
         with:
-          swift-version: "6.0"
+          path: |
+            ~/.local/share/swiftly
+            ~/.local/bin
+          key: swiftly-ubuntu2404-x86_64-v1
+
+      - name: Install latest Swift 6 toolchain via swiftly
+        run: |
+          if [ ! -f "$HOME/.local/share/swiftly/env.sh" ]; then
+            TMP="$(mktemp -d)"
+            curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
+            tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
+            "$TMP/swiftly" init --assume-yes --platform ubuntu24.04
+            rm -rf "$TMP"
+          fi
+          . "$HOME/.local/share/swiftly/env.sh"
+          swift --version
 
       - name: Test and package Ubuntu/Debian release artifacts
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           REPO: ${{ github.repository }}
         run: |
+          . "$HOME/.local/share/swiftly/env.sh"
           swift test
           ./Scripts/package-linux.sh "${VERSION}" --distro ubuntu --formats tar,deb --repo "${REPO}"
 
@@ -162,7 +180,8 @@ jobs:
       - name: Install Fedora build & GTK4/WebKitGTK dependencies
         run: |
           dnf install -y \
-            git curl tar rpm-build gcc gcc-c++ clang lld pkgconf-pkg-config python3 \
+            git curl tar rpm-build gcc gcc-c++ clang lld pkgconf-pkg-config python3 python3-devel \
+            libedit-devel libuuid-devel libstdc++-static \
             gtk4-devel libadwaita-devel webkitgtk6.0-devel \
             sqlite-devel openssl-devel zlib-devel libcurl-devel libxml2-devel \
             libsecret procps-ng desktop-file-utils
@@ -173,19 +192,21 @@ jobs:
       - name: Cache Swift toolchain (Fedora)
         uses: actions/cache@v4
         with:
-          path: /root/.local/share/swiftly
-          key: swiftly-fedora-x86_64-v1
+          path: |
+            /root/.local/share/swiftly
+            /root/.local/bin
+          key: swiftly-fedora-x86_64-v2
 
       - name: Install Swift 6 toolchain via swiftly
         run: |
-          if [ ! -x "$HOME/.local/share/swiftly/bin/swift" ]; then
+          if [ ! -f "$HOME/.local/share/swiftly/env.sh" ]; then
             TMP="$(mktemp -d)"
             curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz" -o "$TMP/swiftly.tar.gz"
             tar -xzf "$TMP/swiftly.tar.gz" -C "$TMP"
             "$TMP/swiftly" init --assume-yes --platform fedora39
             rm -rf "$TMP"
           fi
-          export PATH="$HOME/.local/share/swiftly/bin:$PATH"
+          . "$HOME/.local/share/swiftly/env.sh"
           swift --version
 
       - name: Test and package Fedora release artifacts
@@ -193,7 +214,7 @@ jobs:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           REPO: ${{ github.repository }}
         run: |
-          export PATH="$HOME/.local/share/swiftly/bin:$PATH"
+          . "$HOME/.local/share/swiftly/env.sh"
           swift test
           ./Scripts/package-linux.sh "${VERSION}" --distro fedora --formats tar,rpm --repo "${REPO}"
 
