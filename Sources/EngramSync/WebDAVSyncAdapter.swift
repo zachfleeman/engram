@@ -116,18 +116,18 @@ public actor WebDAVSyncAdapter {
 
     public var config: WebDAVSyncConfig
     private let http: WebDAVHTTPClient
-    private let deviceID: String
+    private let explicitDeviceID: String?
     private let kdfIterations: UInt32
 
     public init(
         config: WebDAVSyncConfig,
         http: WebDAVHTTPClient = URLSessionWebDAVHTTPClient(),
-        deviceID: String = "engram-webdav",
+        deviceID: String? = nil,
         kdfIterations: UInt32 = VaultCrypto.defaultIterations
     ) {
         self.config = config
         self.http = http
-        self.deviceID = deviceID
+        self.explicitDeviceID = deviceID
         self.kdfIterations = kdfIterations
     }
 
@@ -173,6 +173,10 @@ public actor WebDAVSyncAdapter {
             remoteSnapshots[snap.id] = snap
         }
 
+        let effectiveDeviceID: String = {
+            if let explicitDeviceID, !explicitDeviceID.isEmpty { return explicitDeviceID }
+            return SyncDeviceIdentity.deviceID(in: engine.dataDirectory)
+        }()
         // Gather local notes
         var localSnapshots: [String: SyncNoteSnapshot] = [:]
         for section in [LibrarySection.notes, .archive, .trash] {
@@ -188,7 +192,7 @@ public actor WebDAVSyncAdapter {
                     deleted: n.deleted, readOnly: n.readOnly,
                     locked: n.locked, cipher: n.cipher, keyID: meta?.keyID,
                     conflictOf: n.conflictOf, fieldVersions: meta?.fieldVersions ?? [:],
-                    lastEditorDeviceID: deviceID
+                    lastEditorDeviceID: effectiveDeviceID
                 )
             }
         }

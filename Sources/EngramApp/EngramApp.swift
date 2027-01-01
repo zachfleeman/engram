@@ -145,6 +145,12 @@ struct EngramApp: App {
                     }
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                guard preferences.syncMode == .icloud else { return }
+                Task {
+                    await cloudKitAdapter.flushPendingChangesNow()
+                }
+            }
             .onOpenURL { url in
                 Task { await handleIncomingURL(url) }
             }

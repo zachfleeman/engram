@@ -133,4 +133,62 @@ struct SyncEngineTests {
         let syncedOnA = try await engineA.reader.fetchNote(id: note.id)
         #expect(syncedOnA?.body == "# Roadmap\nUpdated on B")
     }
+
+    @Test func sameDeviceSelfEchoNeverSpawnsConflictCopyWhileTwoDistinctDevicesStillDo() throws {
+        let dir1 = FileManager.default.temporaryDirectory.appendingPathComponent("engram-devid-1-\(UUID().uuidString)", isDirectory: true)
+        let dir2 = FileManager.default.temporaryDirectory.appendingPathComponent("engram-devid-2-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: dir1)
+            try? FileManager.default.removeItem(at: dir2)
+        }
+
+        let idA1 = SyncDeviceIdentity.deviceID(in: dir1)
+        let idA2 = SyncDeviceIdentity.deviceID(in: dir1)
+        let idB = SyncDeviceIdentity.deviceID(in: dir2)
+        #expect(SyncDeviceIdentity.isUniqueDeviceID(idA1))
+        #expect(idA1 == idA2)
+        #expect(idA1 != idB)
+        #expect(!SyncDeviceIdentity.isUniqueDeviceID("local"))
+        #expect(!SyncDeviceIdentity.isUniqueDeviceID("icloud"))
+
+        // Single device rapid typing with base == nil and delayed out-of-order self-echoes
+        let echo1 = SyncNoteSnapshot(
+            id: "note-typing", title: "Si", body: "Si",
+            createdAt: 1000, modifiedAt: 1000,
+            fieldVersions: ["body": 1], lastEditorDeviceID: idA1
+        )
+        let echo2 = SyncNoteSnapshot(
+            id: "note-typing", title: "#Sophia's Birthday", body: "#Sophia's Birthday",
+            createdAt: 1000, modifiedAt: 4000,
+            fieldVersions: ["body": 5], lastEditorDeviceID: idA1
+        )
+        let latestLocal = SyncNoteSnapshot(
+            id: "note-typing", title: "Sophia's Birthday List", body: "# Sophia's Birthday List",
+            createdAt: 1000, modifiedAt: 13600,
+            fieldVersions: ["body": 11], lastEditorDeviceID: idA1
+        )
+
+        let m1 = SyncMerge.merge(base: nil, local: latestLocal, remote: echo1)!
+        #expect(m1.conflictCopy == nil)
+        #expect(m1.winner.body == latestLocal.body)
+        #expect(m1.changedLocally == false)
+        #expect(m1.needsUpload == true)
+
+        let m2 = SyncMerge.merge(base: echo1, local: latestLocal, remote: echo2)!
+        #expect(m2.conflictCopy == nil)
+        #expect(m2.winner.body == latestLocal.body)
+        #expect(m2.changedLocally == false)
+        #expect(m2.needsUpload == true)
+
+        // Two genuinely distinct devices diverging without base STILL produce a deterministic conflict copy
+        let otherDevice = SyncNoteSnapshot(
+            id: "note-typing", title: "Other Device Edit", body: "# Other Device Edit",
+            createdAt: 1000, modifiedAt: 9000,
+            fieldVersions: ["body": 4], lastEditorDeviceID: idB
+        )
+        let trueConflict = SyncMerge.merge(base: nil, local: latestLocal, remote: otherDevice)!
+        #expect(trueConflict.conflictCopy != nil)
+        #expect(trueConflict.conflictCopy?.conflictOf == "note-typing")
+        #expect(trueConflict.winner.body == latestLocal.body)
+    }
 }

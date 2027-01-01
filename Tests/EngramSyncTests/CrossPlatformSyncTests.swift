@@ -567,4 +567,41 @@ struct CrossPlatformSyncTests {
         #expect(policy.nextIntervalMs(mode: .folderSync, isFocused: false, secondsSinceActivity: 700, consecutiveErrors: 0) == 120_000)
         #expect(policy.nextIntervalMs(mode: .none, isFocused: true, secondsSinceActivity: 0, consecutiveErrors: 0) == 60_000)
     }
+
+    @Test func cloudKitWebSelfEchoDuringPollingNeverCreatesConflictCopy() async throws {
+        let (engineA, dirA) = try makeTempEngine("ckweb-selfecho")
+        defer { try? FileManager.default.removeItem(at: dirA) }
+
+        let server = MockCloudKitWebServer()
+        let config = CloudKitWebConfig(apiToken: "tok", webAuthToken: "valid-session")
+        // Default nil deviceID resolves a stable unique per-directory device ID
+        let adapter1 = CloudKitWebSyncAdapter(config: config, http: server)
+
+        // 1. Push initial draft to iCloud
+        let note = try await engineA.createNote(body: "Si")
+        let rep1 = try await adapter1.sync(engine: engineA)
+        #expect(rep1.pushed == 1)
+        #expect(rep1.conflictsCreated == 0)
+
+        // Verify persisted unique deviceID was written onto the record
+        let pushedDeviceID = ((server.records[note.id]?.fields["deviceID"] as? [String: Any])?["value"] as? String) ?? ""
+        #expect(SyncDeviceIdentity.isUniqueDeviceID(pushedDeviceID))
+
+        // 2. Edit locally, then clear local sync token + base so the next sync pulls back our own
+        // earlier "Si" record from the server (simulating an out-of-order poll echo across restart!)
+        _ = try await engineA.updateNoteBody(id: note.id, body: "# Sophia's Birthday List")
+        try? FileManager.default.removeItem(at: dirA.appendingPathComponent("cloudkit_web_sync_token.txt"))
+        try await engineA.writer.saveSyncBaseMetadata(
+            remote: CloudKitWebSyncAdapter.remoteName, entityKind: "note", entityID: note.id, baseMeta: ""
+        )
+
+        let adapter2 = CloudKitWebSyncAdapter(config: config, http: server)
+        let rep2 = try await adapter2.sync(engine: engineA)
+        #expect(rep2.conflictsCreated == 0)
+        #expect(rep2.pushed == 1)
+
+        let notes = try await engineA.reader.listNotes(section: .notes)
+        #expect(notes.count == 1)
+        #expect((try await engineA.reader.fetchNote(id: note.id))?.body == "# Sophia's Birthday List")
+    }
 }

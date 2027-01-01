@@ -4,6 +4,66 @@ import CryptoKit
 #endif
 import EngramCore
 
+/// Stable, unique per-installation device identifier persisted in `<dataDirectory>/sync_device_id.txt`.
+/// Gives every Mac, iPhone, iPad, and Linux installation its own identity for deterministic conflict
+/// resolution and same-device echo suppression.
+public enum SyncDeviceIdentity {
+    private static let filename = "sync_device_id.txt"
+
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [String: String] = [:]
+
+        func get(_ key: String) -> String? {
+            lock.withLock { map[key] }
+        }
+
+        func set(_ value: String, for key: String) {
+            lock.withLock { map[key] = value }
+        }
+    }
+
+    private static let cache = Cache()
+
+    public static let genericDeviceIDs: Set<String> = [
+        "", "local", "icloud", "linux-engram", "linux-engram-cli", "engram-webdav"
+    ]
+
+    public static func isUniqueDeviceID(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !genericDeviceIDs.contains(trimmed)
+    }
+
+    public static func deviceID(in dataDirectory: URL) -> String {
+        let key = dataDirectory.standardizedFileURL.path
+        if let cached = cache.get(key) {
+            return cached
+        }
+        let fileURL = dataDirectory.appendingPathComponent(filename)
+        if let raw = try? String(contentsOf: fileURL, encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isUniqueDeviceID(trimmed) {
+                cache.set(trimmed, for: key)
+                return trimmed
+            }
+        }
+        #if os(macOS)
+        let prefix = "macos"
+        #elseif os(iOS)
+        let prefix = "ios"
+        #elseif os(Linux)
+        let prefix = "linux"
+        #else
+        let prefix = "engram"
+        #endif
+        let fresh = "\(prefix)-\(UUID().uuidString.lowercased())"
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        try? Data("\(fresh)\n".utf8).write(to: fileURL, options: [.atomic])
+        cache.set(fresh, for: key)
+        return fresh
+    }
+}
+
 /// Canonical, transport-independent note snapshot used by the pure 3-way merge engine,
 /// Native CloudKit (`CKSyncEngine`), and iCloud Drive / Local Folder sync.
 public struct SyncNoteSnapshot: Codable, Sendable, Equatable {
@@ -174,6 +234,24 @@ public enum SyncMerge {
             return MergeResult(winner: merged, conflictCopy: nil, changedLocally: true, needsUpload: merged != remote)
         }
 
+        // 4b. Same-device causality guard: a single unique installation cannot simultaneously
+        // conflict with itself. If both snapshots carry the exact same unique deviceID (for example,
+        // a delayed CloudKit self-echo, out-of-order `.serverRecordChanged`, or stale retry after
+        // an app restart), advance cleanly to the newer revision without spawning a conflict copy.
+        if local.lastEditorDeviceID == remote.lastEditorDeviceID,
+           SyncDeviceIdentity.isUniqueDeviceID(local.lastEditorDeviceID) {
+            let localWins = isLocalWinner(local: local, remote: remote)
+            let rawWinner = localWins ? local : remote
+            let loser = localWins ? remote : local
+            let merged = mergeFlags(winner: rawWinner, other: loser)
+            return MergeResult(
+                winner: merged,
+                conflictCopy: nil,
+                changedLocally: merged != local,
+                needsUpload: merged != remote
+            )
+        }
+
         // 5. True simultaneous content conflict -> deterministic winner + deterministic Conflict Copy ID!
         let localWins = isLocalWinner(local: local, remote: remote)
         let rawWinner = localWins ? local : remote
@@ -245,10 +323,10 @@ public enum SyncMerge {
         out.readOnly = r
         out.pinnedInTags = Array(Set(winner.pinnedInTags).union(other.pinnedInTags)).sorted()
         out.modifiedAt = max(winner.modifiedAt, other.modifiedAt)
-        out.fieldVersions["pinned"] = pv
-        out.fieldVersions["archived"] = av
-        out.fieldVersions["trashed"] = tv
-        out.fieldVersions["read_only"] = rv
+        if pv > 0 || winner.fieldVersions["pinned"] != nil { out.fieldVersions["pinned"] = pv }
+        if av > 0 || winner.fieldVersions["archived"] != nil { out.fieldVersions["archived"] = av }
+        if tv > 0 || winner.fieldVersions["trashed"] != nil { out.fieldVersions["trashed"] = tv }
+        if rv > 0 || winner.fieldVersions["read_only"] != nil { out.fieldVersions["read_only"] = rv }
         return out
     }
 

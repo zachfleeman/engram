@@ -1535,7 +1535,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
         if let existing = cachedCloudKitAdapter, cachedCloudKitConfig == cfg {
             return existing
         }
-        let fresh = CloudKitWebSyncAdapter(config: cfg, deviceID: "linux-engram")
+        let fresh = CloudKitWebSyncAdapter(config: cfg)
         cachedCloudKitAdapter = fresh
         cachedCloudKitConfig = cfg
         return fresh

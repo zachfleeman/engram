@@ -312,7 +312,13 @@ private struct IOSAppearanceHost: View {
             showGraph: $showGraph
         )
         .task(id: "\(preferences.syncMode.rawValue)-\(scenePhase)") {
-            guard (preferences.syncMode == .icloud || preferences.syncMode == .webdav), scenePhase == .active else { return }
+            guard preferences.syncMode == .icloud || preferences.syncMode == .webdav else { return }
+            if scenePhase != .active {
+                if preferences.syncMode == .icloud {
+                    await cloudKitAdapter.flushPendingChangesNow()
+                }
+                return
+            }
             if preferences.syncMode == .icloud {
                 await cloudKitAdapter.fetchChangesIfStarted(userInitiated: true)
             } else {

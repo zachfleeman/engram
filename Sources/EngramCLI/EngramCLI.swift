@@ -199,8 +199,7 @@ struct EngramCLIMain {
                     apiToken: apiToken,
                     webAuthToken: webAuthToken,
                     environment: cfg.cloudKitEnvironment ?? .production
-                ),
-                deviceID: "linux-engram-cli"
+                )
             )
             let report = try await adapter.sync(engine: engine)
             print("iCloud sync complete: pulled=\(report.pulled) pushed=\(report.pushed) conflicts=\(report.conflictsCreated) blobs=\(report.blobsSynced)")

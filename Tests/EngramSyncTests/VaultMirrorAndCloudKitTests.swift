@@ -1022,6 +1022,79 @@ struct VaultMirrorAndCloudKitTests {
         let allNotes = try await engine.reader.listNotes(section: .notes)
         #expect(allNotes.count == 1)
     }
+
+    @Test func cloudKitRapidTypingSelfEchoAndServerRecordChangedProduceZeroConflictCopies() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("engram-ck-selfecho-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dirA = tempRoot.appendingPathComponent("DeviceA", isDirectory: true)
+        let dirB = tempRoot.appendingPathComponent("DeviceB", isDirectory: true)
+        let engineA = try EngramEngine(dataDirectory: dirA)
+        let engineB = try EngramEngine(dataDirectory: dirB)
+
+        let adapterA = CloudKitSyncAdapter(engine: engineA)
+        let adapterA2 = CloudKitSyncAdapter(engine: engineA)
+        let adapterB = CloudKitSyncAdapter(engine: engineB)
+
+        #expect(SyncDeviceIdentity.isUniqueDeviceID(adapterA.deviceID))
+        #expect(adapterA.deviceID == adapterA2.deviceID)
+        #expect(adapterA.deviceID != adapterB.deviceID)
+
+        // Simulate rapid typing on a brand-new note:
+        // 1. Keystroke #1 creates "Si" and encodes record #1 for upload
+        let note = try await engineA.createNote(body: "Si")
+        let record1 = try #require(await adapterA.buildNoteRecordForTesting(noteID: note.id))
+        let echo1 = try #require(CloudKitSyncAdapter.decodeNote(from: record1))
+        #expect(echo1.lastEditorDeviceID == adapterA.deviceID)
+
+        // 2. User keeps typing "#Sophia's Birthday" and encodes record #2
+        _ = try await engineA.updateNoteBody(id: note.id, body: "#Sophia's Birthday")
+        let record2 = try #require(await adapterA.buildNoteRecordForTesting(noteID: note.id))
+        let echo2 = try #require(CloudKitSyncAdapter.decodeNote(from: record2))
+
+        // 3. User finishes typing "# Sophia's Birthday List" locally before earlier sends resolve
+        _ = try await engineA.updateNoteBody(id: note.id, body: "# Sophia's Birthday List\n- Cake\n- Balloons")
+
+        // 4. Delayed self-echo / `.serverRecordChanged` delivers record #1 ("Si") while sync_base is nil
+        let needsUp1 = await adapterA.mergeIncomingRemoteNote(echo1)
+        #expect(needsUp1 == true)
+        var allNotesA = try await engineA.reader.listNotes(section: .notes)
+        #expect(allNotesA.count == 1)
+        #expect((try await engineA.reader.fetchNote(id: note.id))?.body == "# Sophia's Birthday List\n- Cake\n- Balloons")
+
+        // 5. Delayed self-echo delivers record #2 ("#Sophia's Birthday") while sync_base is stale ("Si")
+        let needsUp2 = await adapterA.mergeIncomingRemoteNote(echo2)
+        #expect(needsUp2 == true)
+        allNotesA = try await engineA.reader.listNotes(section: .notes)
+        #expect(allNotesA.count == 1)
+        #expect((try await engineA.reader.fetchNote(id: note.id))?.body == "# Sophia's Birthday List\n- Cake\n- Balloons")
+
+        // 6. Simulate app restart (empty in-memory hash cache) and replay echo #1 again:
+        // persisted unique deviceID must STILL suppress spurious conflict copies!
+        let restartedA = CloudKitSyncAdapter(engine: engineA)
+        let needsUpAfterRestart = await restartedA.mergeIncomingRemoteNote(echo1)
+        #expect(needsUpAfterRestart == true)
+        allNotesA = try await engineA.reader.listNotes(section: .notes)
+        #expect(allNotesA.count == 1)
+        #expect((try await engineA.reader.fetchNote(id: note.id))?.body == "# Sophia's Birthday List\n- Cake\n- Balloons")
+
+        // 7. Genuine concurrent edit from a DIFFERENT device (adapterB) MUST still create a conflict copy!
+        let remoteFromB = SyncNoteSnapshot(
+            id: note.id,
+            title: "Sophia's Birthday List",
+            body: "# Sophia's Birthday List\n- Different item from iPhone",
+            createdAt: note.createdAt,
+            modifiedAt: Note.nowMs() + 5_000,
+            fieldVersions: ["body": 3],
+            lastEditorDeviceID: adapterB.deviceID
+        )
+        let needsUpConflict = await restartedA.mergeIncomingRemoteNote(remoteFromB)
+        #expect(needsUpConflict == true)
+        allNotesA = try await engineA.reader.listNotes(section: .notes)
+        #expect(allNotesA.count == 2)
+        #expect(allNotesA.contains(where: { $0.conflictOf == note.id }))
+    }
     #endif
 }
 

@@ -92,6 +92,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     }
 
     public let containerIdentifier: String
+    public let deviceID: String
     private let engine: EngramEngine
     private let stateURL: URL
     private let envMarkerURL: URL
@@ -99,21 +100,26 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
     private var ckSyncEngine: CKSyncEngine?
     private let lock = NSLock()
     private var baseSnapshots: [String: SyncNoteSnapshot] = [:]
+    private var recentSentContentHashes: [String: [String]] = [:]
     private var tempAssetFiles: [URL] = []
     private var uploadedBlobHashes: Set<String> = []
     private var blobMimeHints: [String: String] = [:]
     private var blobEncryptedHints: [String: Bool] = [:]
-    private var fastSendTask: Task<Void, Never>?
+    private var fastSendDebounceTask: Task<Void, Never>?
+    private var isFastSendInFlight: Bool = false
+    private var needsFollowUpSend: Bool = false
     private var pathMonitor: NWPathMonitor?
     private var wasNetworkOffline: Bool = false
     public var onStatusChange: (@Sendable (CloudKitSyncStatus) -> Void)?
 
     public init(
         engine: EngramEngine,
-        containerIdentifier: String = EngramCoreVersion.cloudKitContainerIdentifier
+        containerIdentifier: String = EngramCoreVersion.cloudKitContainerIdentifier,
+        deviceID: String? = nil
     ) {
         self.engine = engine
         self.containerIdentifier = containerIdentifier
+        self.deviceID = deviceID ?? SyncDeviceIdentity.deviceID(in: engine.dataDirectory)
         self.stateURL = engine.dataDirectory.appendingPathComponent("cloudkit_state.bin")
         self.envMarkerURL = engine.dataDirectory.appendingPathComponent("cloudkit_env.txt")
         let dirHash = String(BlobStore.sha256Hex(Data(engine.dataDirectory.standardizedFileURL.path.utf8)).prefix(12))
@@ -133,10 +139,29 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
 
     deinit {
         lock.withLock {
-            fastSendTask?.cancel()
-            fastSendTask = nil
+            fastSendDebounceTask?.cancel()
+            fastSendDebounceTask = nil
             pathMonitor?.cancel()
             pathMonitor = nil
+        }
+    }
+
+    private func recordSentContentHash(_ hash: String, for noteID: String) {
+        lock.withLock {
+            var list = recentSentContentHashes[noteID] ?? []
+            if list.last != hash {
+                list.append(hash)
+                if list.count > 64 {
+                    list.removeFirst(list.count - 64)
+                }
+                recentSentContentHashes[noteID] = list
+            }
+        }
+    }
+
+    private func isRecentSelfEcho(noteID: String, contentHash: String) -> Bool {
+        lock.withLock {
+            recentSentContentHashes[noteID]?.contains(contentHash) ?? false
         }
     }
 
@@ -412,25 +437,75 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
 
     // MARK: - Enqueue APIs
 
-    /// Nudges `CKSyncEngine` to push queued local edits within ~400ms instead of waiting for
-    /// background coalescing, giving near-instant cross-device sync.
-    private func scheduleFastSend() {
+    /// Coalesces rapid typing edits (~1.2s) and sends pending changes serially WITHOUT ever cancelling
+    /// an already in-flight `sendChanges` call (which otherwise races with `systemFields` updates and
+    /// triggers spurious `.serverRecordChanged` bounces).
+    private func scheduleFastSend(delayMs: Int = 1200) {
         lock.withLock {
-            fastSendTask?.cancel()
-            fastSendTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(400))
-                guard !Task.isCancelled, let self, let engine = self.ckSyncEngine else { return }
-                let options = CKSyncEngine.SendChangesOptions(
-                    scope: .all,
-                    operationGroup: Self.makeUserInitiatedGroup(name: "EngramFastSend")
-                )
-                do {
-                    try await engine.sendChanges(options)
-                } catch {
-                    // CKSyncEngine retains pending changes and retries automatically when network recovers.
+            if isFastSendInFlight {
+                needsFollowUpSend = true
+                return
+            }
+            fastSendDebounceTask?.cancel()
+            fastSendDebounceTask = Task { [weak self] in
+                if delayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
                 }
+                guard !Task.isCancelled, let self else { return }
+                await self.runFastSendLoop()
             }
         }
+    }
+
+    private func runFastSendLoop() async {
+        while true {
+            let syncEngine: CKSyncEngine? = lock.withLock {
+                if isFastSendInFlight {
+                    needsFollowUpSend = true
+                    return nil
+                }
+                isFastSendInFlight = true
+                needsFollowUpSend = false
+                fastSendDebounceTask = nil
+                return ckSyncEngine
+            }
+            guard let syncEngine else { return }
+
+            let options = CKSyncEngine.SendChangesOptions(
+                scope: .all,
+                operationGroup: Self.makeUserInitiatedGroup(name: "EngramFastSend")
+            )
+            do {
+                try await syncEngine.sendChanges(options)
+            } catch {
+                // CKSyncEngine retains pending changes and retries automatically when network recovers.
+            }
+
+            let shouldRunAgain = lock.withLock { () -> Bool in
+                isFastSendInFlight = false
+                if needsFollowUpSend {
+                    needsFollowUpSend = false
+                    return true
+                }
+                return false
+            }
+            if !shouldRunAgain { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            if Task.isCancelled { return }
+        }
+    }
+
+    /// Immediately flushes any debounced pending CloudKit uploads (e.g., when entering background).
+    public func flushPendingChangesNow() async {
+        guard let ckSyncEngine else { return }
+        let hasPending = !ckSyncEngine.state.pendingRecordZoneChanges.isEmpty
+            || lock.withLock { fastSendDebounceTask != nil || needsFollowUpSend }
+        guard hasPending else { return }
+        lock.withLock {
+            fastSendDebounceTask?.cancel()
+            fastSendDebounceTask = nil
+        }
+        await runFastSendLoop()
     }
 
     public func enqueueNoteSave(noteID: String) {
@@ -536,11 +611,68 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
                 operationGroup: Self.makeUserInitiatedGroup(name: "EngramSyncNowSend")
             )
             try await ckSyncEngine.fetchChanges(fetchOptions)
+            await enqueueDirtyLocalNotes(into: ckSyncEngine)
             try await ckSyncEngine.sendChanges(sendOptions)
             onStatusChange?(.synced(Date()))
         } catch {
             onStatusChange?(.error(error.localizedDescription))
         }
+    }
+
+    /// Detects any local notes whose current content or metadata differs from persisted `sync_base`
+    /// (e.g., edits flushed on app exit or written by CLI) and ensures they are queued for upload.
+    internal func enqueueDirtyLocalNotes(into syncEngine: CKSyncEngine? = nil) async {
+        let target = syncEngine ?? ckSyncEngine
+        guard let target else { return }
+        let baseMetaMap = (try? await engine.reader.fetchAllSyncBaseMetadata(remote: Self.remoteName, entityKind: "note")) ?? [:]
+        var persistedBases: [String: SyncNoteSnapshot] = [:]
+        let decoder = JSONDecoder()
+        for (id, json) in baseMetaMap where !json.isEmpty {
+            if let data = json.data(using: .utf8),
+               let snap = try? decoder.decode(SyncNoteSnapshot.self, from: data) {
+                persistedBases[id] = snap
+            }
+        }
+        var seen = Set<String>()
+        var dirtyChanges: [CKSyncEngine.PendingRecordZoneChange] = []
+        for section in [LibrarySection.notes, .archive, .trash] {
+            let summaries = (try? await engine.reader.listNotes(section: section)) ?? []
+            for summary in summaries where seen.insert(summary.id).inserted {
+                guard let note = try? await engine.reader.fetchNote(id: summary.id) else { continue }
+                let meta = try? await engine.reader.fetchSyncMetadata(noteID: note.id)
+                let current = SyncNoteSnapshot(
+                    id: note.id, title: note.title, body: note.body,
+                    createdAt: note.createdAt, modifiedAt: note.modifiedAt,
+                    pinned: note.pinned, pinnedInTags: note.pinnedInTags,
+                    archived: note.archived, trashed: note.trashed,
+                    deleted: note.deleted, readOnly: note.readOnly,
+                    locked: note.locked, cipher: note.cipher, keyID: meta?.keyID,
+                    conflictOf: note.conflictOf, fieldVersions: meta?.fieldVersions ?? [:],
+                    lastEditorDeviceID: deviceID
+                )
+                let base = lock.withLock { baseSnapshots[note.id] } ?? persistedBases[note.id]
+                if let base, Self.snapshotsEquivalentForSync(base, current) {
+                    continue
+                }
+                dirtyChanges.append(.saveRecord(Self.noteRecordID(noteID: note.id)))
+            }
+        }
+        if !dirtyChanges.isEmpty {
+            target.state.add(pendingRecordZoneChanges: dirtyChanges)
+        }
+    }
+
+    private static func snapshotsEquivalentForSync(_ a: SyncNoteSnapshot, _ b: SyncNoteSnapshot) -> Bool {
+        a.contentHash() == b.contentHash()
+            && a.title == b.title
+            && a.pinned == b.pinned
+            && a.archived == b.archived
+            && a.trashed == b.trashed
+            && a.deleted == b.deleted
+            && a.readOnly == b.readOnly
+            && a.locked == b.locked
+            && a.keyID == b.keyID
+            && a.conflictOf == b.conflictOf
     }
 
     // MARK: - System Fields Archiving
@@ -572,6 +704,7 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
             }
             record["locked"] = 1 as NSNumber
             record["keyID"] = snap.keyID as NSString?
+            record["body"] = nil
             record.encryptedValues["body"] = nil
             record["bodyAsset"] = nil
             record["cipher"] = nil
@@ -648,6 +781,8 @@ public final class CloudKitSyncAdapter: NSObject, @unchecked Sendable {
                 body = decodedBody
             } else if let inline = record.encryptedValues["body"] as? String {
                 body = inline
+            } else if let plainInline = record["body"] as? String {
+                body = plainInline
             } else {
                 return nil
             }
@@ -867,12 +1002,15 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
                 case RecordType.note:
                     if let remoteSnap = Self.decodeNote(from: record) {
                         // Depends #2: Merge BEFORE overwriting sync_base so merge reads the previous base!
-                        await mergeIncomingRemoteNote(remoteSnap)
+                        let needsUpload = await mergeIncomingRemoteNote(remoteSnap)
                         let sysFields = Self.archiveSystemFields(of: record)
                         try? await engine.writer.saveSyncSystemFields(
                             remote: Self.remoteName, entityKind: "note", entityID: remoteSnap.id,
                             systemFields: sysFields, baseBody: remoteSnap.locked ? nil : remoteSnap.body
                         )
+                        if needsUpload {
+                            enqueueNoteSave(noteID: remoteSnap.id)
+                        }
                     }
 
                 case RecordType.vaultKey:
@@ -989,8 +1127,11 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
                 switch saved.recordType {
                 case RecordType.note:
                     if let decoded = Self.decodeNote(from: saved) {
+                        recordSentContentHash(decoded.contentHash(), for: decoded.id)
                         lock.withLock { baseSnapshots[decoded.id] = decoded }
-                        if let baseData = try? JSONEncoder().encode(decoded),
+                        var baseToPersist = decoded
+                        if baseToPersist.locked { baseToPersist.body = "" }
+                        if let baseData = try? JSONEncoder().encode(baseToPersist),
                            let baseJSON = String(data: baseData, encoding: .utf8) {
                             try? await engine.writer.saveSyncBaseMetadata(
                                 remote: Self.remoteName, entityKind: "note", entityID: decoded.id,
@@ -1043,12 +1184,14 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
                     case RecordType.note:
                         if let remoteSnap = Self.decodeNote(from: serverRecord) {
                             // Depends #2: Merge BEFORE saving incoming server base/system fields
-                            await mergeIncomingRemoteNote(remoteSnap)
+                            let needsUpload = await mergeIncomingRemoteNote(remoteSnap)
                             try? await engine.writer.saveSyncSystemFields(
                                 remote: Self.remoteName, entityKind: "note", entityID: remoteSnap.id,
                                 systemFields: sysFields, baseBody: remoteSnap.locked ? nil : remoteSnap.body
                             )
-                            enqueueNoteSave(noteID: serverRecord.recordID.recordName)
+                            if needsUpload {
+                                enqueueNoteSave(noteID: serverRecord.recordID.recordName)
+                            }
                         }
 
                     case RecordType.vaultKey:
@@ -1228,10 +1371,12 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
             cipher: note.cipher,
             keyID: syncMeta?.keyID,
             conflictOf: note.conflictOf,
-            fieldVersions: syncMeta?.fieldVersions ?? [:]
+            fieldVersions: syncMeta?.fieldVersions ?? [:],
+            lastEditorDeviceID: deviceID
         )
         do {
             try encodeNote(snap, into: record)
+            recordSentContentHash(snap.contentHash(), for: snap.id)
             return record
         } catch {
             return nil
@@ -1356,6 +1501,7 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
         try? FileManager.default.removeItem(at: stateURL)
         lock.withLock {
             baseSnapshots.removeAll()
+            recentSentContentHashes.removeAll()
             uploadedBlobHashes.removeAll()
         }
 
@@ -1434,22 +1580,8 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
 
     // MARK: - Inbound Record Mergers
 
-    internal func mergeIncomingRemoteNote(_ remote: SyncNoteSnapshot) async {
-        let localNote = try? await engine.reader.fetchNote(id: remote.id)
-        let localMeta = try? await engine.reader.fetchSyncMetadata(noteID: remote.id)
-        let localSnap = localNote.map {
-            SyncNoteSnapshot(
-                id: $0.id, title: $0.title, body: $0.body,
-                createdAt: $0.createdAt, modifiedAt: $0.modifiedAt,
-                pinned: $0.pinned, pinnedInTags: $0.pinnedInTags,
-                archived: $0.archived, trashed: $0.trashed,
-                deleted: $0.deleted, readOnly: $0.readOnly,
-                locked: $0.locked, cipher: $0.cipher,
-                keyID: localMeta?.keyID,
-                conflictOf: $0.conflictOf,
-                fieldVersions: localMeta?.fieldVersions ?? [:]
-            )
-        }
+    @discardableResult
+    internal func mergeIncomingRemoteNote(_ remote: SyncNoteSnapshot) async -> Bool {
         var base = lock.withLock { baseSnapshots[remote.id] }
         if base == nil,
            let persistedMap = try? await engine.reader.fetchAllSyncBaseMetadata(remote: Self.remoteName, entityKind: "note"),
@@ -1460,7 +1592,42 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
             base = decodedBase
         }
 
-        guard let result = SyncMerge.merge(base: base, local: localSnap, remote: remote) else { return }
+        let localNote = try? await engine.reader.fetchNote(id: remote.id)
+        let localMeta = try? await engine.reader.fetchSyncMetadata(noteID: remote.id)
+        let localSnap: SyncNoteSnapshot? = localNote.map { note in
+            var snap = SyncNoteSnapshot(
+                id: note.id, title: note.title, body: note.body,
+                createdAt: note.createdAt, modifiedAt: note.modifiedAt,
+                pinned: note.pinned, pinnedInTags: note.pinnedInTags,
+                archived: note.archived, trashed: note.trashed,
+                deleted: note.deleted, readOnly: note.readOnly,
+                locked: note.locked, cipher: note.cipher,
+                keyID: localMeta?.keyID,
+                conflictOf: note.conflictOf,
+                fieldVersions: localMeta?.fieldVersions ?? [:],
+                lastEditorDeviceID: deviceID
+            )
+            // Preserve the base editor ID when local content hasn't diverged from base.
+            if let base, base.contentHash() == snap.contentHash() {
+                snap.lastEditorDeviceID = base.lastEditorDeviceID
+            }
+            return snap
+        }
+
+        // If `remote` matches a content hash this adapter recently encoded/sent, it is provably an
+        // echo of our own earlier upload (e.g., APNs self-echo or `.serverRecordChanged` during rapid
+        // typing). Treat `remote` as the common ancestor so newer local edits win cleanly with ZERO
+        // spurious conflict copies.
+        let effectiveBase: SyncNoteSnapshot?
+        if isRecentSelfEcho(noteID: remote.id, contentHash: remote.contentHash()) {
+            effectiveBase = remote
+        } else {
+            effectiveBase = base
+        }
+
+        guard let result = SyncMerge.merge(base: effectiveBase, local: localSnap, remote: remote) else {
+            return false
+        }
         if result.changedLocally {
             let w = result.winner
             try? await engine.writer.applyRemoteNoteState(
@@ -1488,14 +1655,17 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
             engine.emit(.notesChanged([conflict.id]))
         }
         // Record last known SERVER state as base (never the un-uploaded merged winner!)
-        lock.withLock { baseSnapshots[remote.id] = remote }
-        if let remoteData = try? JSONEncoder().encode(remote),
+        var remoteBase = remote
+        if remoteBase.locked { remoteBase.body = "" }
+        lock.withLock { baseSnapshots[remote.id] = remoteBase }
+        if let remoteData = try? JSONEncoder().encode(remoteBase),
            let remoteJSON = String(data: remoteData, encoding: .utf8) {
             try? await engine.writer.saveSyncBaseMetadata(
                 remote: Self.remoteName, entityKind: "note", entityID: remote.id,
                 baseMeta: remoteJSON
             )
         }
+        return result.needsUpload
     }
 
     internal func mergeIncomingVaultKey(_ remoteKey: VaultKeyRecord) async {
@@ -1550,6 +1720,10 @@ extension CloudKitSyncAdapter: CKSyncEngineDelegate {
 
     internal func buildAttachmentRecordForTesting(blobHash: String) async -> CKRecord? {
         await buildAttachmentRecord(blobHash: blobHash, recordID: Self.attachmentRecordID(blobHash: blobHash))
+    }
+
+    internal func buildNoteRecordForTesting(noteID: String) async -> CKRecord? {
+        await buildNoteRecord(noteID: noteID, recordID: Self.noteRecordID(noteID: noteID))
     }
 }
 #endif

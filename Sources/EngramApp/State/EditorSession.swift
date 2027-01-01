@@ -917,21 +917,39 @@ public final class EditorSession: Identifiable {
         let unlockedNoteIDs = Set(store.unlockedNoteBodies.keys)
         let writer = store.engine.writer
         let sem = DispatchSemaphore(value: 0)
+        final class FlushedIDBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ids: [String] = []
+            func set(_ newIDs: [String]) { lock.withLock { ids = newIDs } }
+            func get() -> [String] { lock.withLock { ids } }
+        }
+        let flushedBox = FlushedIDBox()
         Task.detached {
+            var written: [String] = []
             for (noteID, entry) in orderedEntries {
                 if entry.needsCreation {
-                    _ = try? await writer.createNote(id: noteID, body: entry.body, initialTag: entry.creationTag)
+                    if (try? await writer.createNote(id: noteID, body: entry.body, initialTag: entry.creationTag)) != nil {
+                        written.append(noteID)
+                    }
                 } else if entry.isLocked {
                     if !keyring.isEmpty && unlockedNoteIDs.contains(noteID) {
-                        _ = try? await writer.updateLockedNoteBody(id: noteID, newBody: entry.body, keyring: keyring)
+                        if (try? await writer.updateLockedNoteBody(id: noteID, newBody: entry.body, keyring: keyring)) != nil {
+                            written.append(noteID)
+                        }
                     }
                 } else {
-                    _ = try? await writer.updateNoteBody(id: noteID, body: entry.body)
+                    if (try? await writer.updateNoteBody(id: noteID, body: entry.body)) != nil {
+                        written.append(noteID)
+                    }
                 }
             }
+            flushedBox.set(written)
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 1.5)
+        for id in flushedBox.get() {
+            store.notifyNoteSaved(id)
+        }
     }
 
     private func preventSuddenTermination() {

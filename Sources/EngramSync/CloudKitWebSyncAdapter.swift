@@ -138,21 +138,42 @@ public actor CloudKitWebSyncAdapter {
 
     public var config: CloudKitWebConfig
     private let http: CloudKitWebHTTPClient
-    private let deviceID: String
+    private let explicitDeviceID: String?
     private var zoneEnsured = false
     /// Tracks which optional content fields (`bodyAsset`, `cipher`, `cipherAsset`, `keyID`) were seen
     /// on each server record so locking or shrinking a note explicitly sends `null` for obsolete fields
     /// without ever sending undefined fields to Production CloudKit.
     private var knownServerFields: [String: Set<String>] = [:]
+    /// Bounded history of content hashes pushed by this adapter so echoes of our own recent pushes
+    /// arriving during polling never spawn spurious conflict copies.
+    private var recentSentContentHashes: [String: [String]] = [:]
 
     public init(
         config: CloudKitWebConfig,
         http: CloudKitWebHTTPClient = URLSessionCloudKitHTTPClient(),
-        deviceID: String = "linux-engram"
+        deviceID: String? = nil
     ) {
         self.config = config
         self.http = http
-        self.deviceID = deviceID
+        self.explicitDeviceID = deviceID
+    }
+
+    private func resolvedDeviceID(for engine: EngramEngine) -> String {
+        if let explicitDeviceID, !explicitDeviceID.isEmpty {
+            return explicitDeviceID
+        }
+        return SyncDeviceIdentity.deviceID(in: engine.dataDirectory)
+    }
+
+    private func recordSentContentHash(_ hash: String, for noteID: String) {
+        var list = recentSentContentHashes[noteID] ?? []
+        if list.last != hash {
+            list.append(hash)
+            if list.count > 64 {
+                list.removeFirst(list.count - 64)
+            }
+            recentSentContentHashes[noteID] = list
+        }
     }
 
     public func updateConfig(_ newConfig: CloudKitWebConfig) {
@@ -299,6 +320,7 @@ public actor CloudKitWebSyncAdapter {
             }
         }
 
+        let effectiveDeviceID = resolvedDeviceID(for: engine)
         let localNotes = try await loadAllLocalNotes(engine: engine)
         for note in localNotes {
             let meta = try? await engine.reader.fetchSyncMetadata(noteID: note.id)
@@ -319,12 +341,15 @@ public actor CloudKitWebSyncAdapter {
                 keyID: meta?.keyID,
                 conflictOf: note.conflictOf,
                 fieldVersions: meta?.fieldVersions ?? [:],
-                lastEditorDeviceID: deviceID
+                lastEditorDeviceID: effectiveDeviceID
             )
 
             if let base = baseSnapshots[note.id], snapshotsEqual(base, snap) {
                 continue
             }
+
+            // Record content hash before uploading so any concurrent/delayed poll echo is recognized.
+            recordSentContentHash(snap.contentHash(), for: snap.id)
 
             // Upload note asset + modify ENNote record
             if let savedTag = try await pushNote(snap, changeTag: changeTags[note.id]) {
@@ -465,21 +490,34 @@ public actor CloudKitWebSyncAdapter {
                     remoteNoteIDs.insert(recordName)
                     if let remoteSnap = try await decodeWebNote(recordName: recordName, fields: fields) {
                         let base = baseSnapshots[remoteSnap.id]
+                        let effectiveDeviceID = resolvedDeviceID(for: engine)
                         let localNote = try? await engine.reader.fetchNote(id: remoteSnap.id)
                         let localMeta = try? await engine.reader.fetchSyncMetadata(noteID: remoteSnap.id)
-                        let localSnap = localNote.map { n in
-                            SyncNoteSnapshot(
+                        let localSnap: SyncNoteSnapshot? = localNote.map { n in
+                            var snap = SyncNoteSnapshot(
                                 id: n.id, title: n.title, body: n.body,
                                 createdAt: n.createdAt, modifiedAt: n.modifiedAt,
                                 pinned: n.pinned, pinnedInTags: n.pinnedInTags,
                                 archived: n.archived, trashed: n.trashed,
                                 deleted: n.deleted, readOnly: n.readOnly,
                                 locked: n.locked, cipher: n.cipher, keyID: localMeta?.keyID,
-                                conflictOf: n.conflictOf, fieldVersions: localMeta?.fieldVersions ?? [:]
+                                conflictOf: n.conflictOf, fieldVersions: localMeta?.fieldVersions ?? [:],
+                                lastEditorDeviceID: effectiveDeviceID
                             )
+                            if let base, base.contentHash() == snap.contentHash() {
+                                snap.lastEditorDeviceID = base.lastEditorDeviceID
+                            }
+                            return snap
                         }
 
-                        if let result = SyncMerge.merge(base: base, local: localSnap, remote: remoteSnap) {
+                        let effectiveBase: SyncNoteSnapshot?
+                        if recentSentContentHashes[remoteSnap.id]?.contains(remoteSnap.contentHash()) == true {
+                            effectiveBase = remoteSnap
+                        } else {
+                            effectiveBase = base
+                        }
+
+                        if let result = SyncMerge.merge(base: effectiveBase, local: localSnap, remote: remoteSnap) {
                             if result.changedLocally {
                                 let w = result.winner
                                 try? await engine.writer.applyRemoteNoteState(
