@@ -26,8 +26,16 @@ struct SettingsView: View {
 
     @State private var isCustomDateFormat = false
 
+    // Agents & MCP Setup Builder State
+    @State private var mcpClient: MCPClientKind = .claudeCode
+    @State private var mcpAllowWrites = false
+    @State private var mcpOnlyTagsText = ""
+    @State private var mcpExcludeTagsText = ""
+    @State private var mcpCopiedFeedback = false
+    @State private var mcpActivity: [MCPActivityEntry] = []
+
     enum SettingsTab: Hashable {
-        case general, editor, themes, sync, security
+        case general, editor, themes, sync, agents, security
     }
 
     private static let datePresets: [String] = [
@@ -68,11 +76,15 @@ struct SettingsView: View {
                 .tabItem { Label("Sync", systemImage: "icloud") }
                 .tag(SettingsTab.sync)
 
+            agentsTab
+                .tabItem { Label("Agents", systemImage: "sparkles") }
+                .tag(SettingsTab.agents)
+
             securityTab
                 .tabItem { Label("Security", systemImage: "lock") }
                 .tag(SettingsTab.security)
         }
-        .frame(width: 560)
+        .frame(width: 600)
         .onChange(of: preferences.typography) { _, next in
             if draftTypography != next {
                 draftTypography = next
@@ -892,6 +904,165 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: - Agents & MCP
+
+    private var mcpConfigOptions: MCPClientConfigGenerator.Options {
+        let only = mcpOnlyTagsText.split(separator: ",").map(String.init)
+        let exclude = mcpExcludeTagsText.split(separator: ",").map(String.init)
+        return MCPClientConfigGenerator.Options(
+            cliPath: MCPClientConfigGenerator.defaultCLIPath(),
+            allowWrites: mcpAllowWrites,
+            onlyTags: only,
+            excludeTags: exclude
+        )
+    }
+
+    private var agentsTab: some View {
+        let snippet = MCPClientConfigGenerator.snippet(for: mcpClient, options: mcpConfigOptions)
+        let isCommand = (mcpClient == .claudeCode || mcpClient == .codex)
+
+        return Form {
+            Section {
+                LabeledContent("Server Binary") {
+                    Text((mcpConfigOptions.cliPath as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+
+                Toggle("Allow agents to create and edit notes", isOn: $mcpAllowWrites)
+
+                TextField("Only allow tags", text: $mcpOnlyTagsText, prompt: Text("e.g. work, projects (optional)"))
+                TextField("Exclude tags", text: $mcpExcludeTagsText, prompt: Text("e.g. personal, journal (optional)"))
+            } header: {
+                Text("Model Context Protocol (MCP)")
+            } footer: {
+                Text("Read-only by default. Locked notes are strictly excluded, every agent edit saves a version-history snapshot first, and changes sync immediately while Engram is running.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Picker("Agent Client", selection: $mcpClient) {
+                    ForEach(MCPClientKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: true) {
+                    Text(snippet)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(0.05))
+                )
+
+                HStack {
+                    Button {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(snippet, forType: .string)
+                        mcpCopiedFeedback = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.8))
+                            mcpCopiedFeedback = false
+                        }
+                    } label: {
+                        Label(
+                            mcpCopiedFeedback ? "Copied" : (isCommand ? "Copy Setup Command" : "Copy JSON Config"),
+                            systemImage: mcpCopiedFeedback ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Text(mcpAllowWrites ? "Read + Write (--allow-writes)" : "Read-Only")
+                        .font(.caption)
+                        .foregroundStyle(mcpAllowWrites ? .orange : .secondary)
+                }
+            } header: {
+                Text("Connect Your Agent")
+            }
+
+            Section {
+                if mcpActivity.isEmpty {
+                    Text("No recent agent activity recorded yet.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(mcpActivity.prefix(12)) { entry in
+                        HStack(spacing: 8) {
+                            Image(systemName: entry.isWrite ? "pencil.circle.fill" : "eye.circle")
+                                .foregroundStyle(entry.isError ? .red : (entry.isWrite ? Color.accentColor : .secondary))
+                                .font(.system(size: 13))
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 5) {
+                                    Text(entry.tool)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    Text("· \(entry.clientName)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let title = entry.noteTitle, !title.isEmpty {
+                                    Text(title)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer()
+
+                            Text(Self.relativeTimestamp(ms: entry.timestampMs))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+
+                HStack {
+                    Button("Refresh") {
+                        mcpActivity = MCPActivityLog.readRecent(in: store.engine.dataDirectory, limit: 25)
+                    }
+                    .controlSize(.small)
+
+                    if !mcpActivity.isEmpty {
+                        Button("Clear Activity", role: .destructive) {
+                            MCPActivityLog.clear(in: store.engine.dataDirectory)
+                            mcpActivity = []
+                        }
+                        .controlSize(.small)
+                    }
+                    Spacer()
+                }
+            } header: {
+                Text("Recent Agent Activity")
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            mcpActivity = MCPActivityLog.readRecent(in: store.engine.dataDirectory, limit: 25)
+        }
+        .onChange(of: store.agentModifiedNoteIDs) { _, _ in
+            mcpActivity = MCPActivityLog.readRecent(in: store.engine.dataDirectory, limit: 25)
+        }
+    }
+
+    private static func relativeTimestamp(ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: Date())
     }
 
     private var passwordChangeSheet: some View {

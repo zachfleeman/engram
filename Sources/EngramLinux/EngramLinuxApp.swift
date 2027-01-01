@@ -58,6 +58,8 @@ final class EngramLinuxApplication: @unchecked Sendable {
     private var desktopInterfaceSettings: UnsafeMutablePointer<GSettings>? = nil
     private var appliedTextScale: Double = 1.0
     private var systemThemePollTimerID: guint = 0
+    private var lastObservedChangeSeq: Int64 = 0
+    private var isExternalChangePollInFlight: Bool = false
 
     func run() {
         gtkApp = adw_application_new("com.zfleeman.engram", GApplicationFlags(rawValue: 0))
@@ -228,7 +230,51 @@ final class EngramLinuxApplication: @unchecked Sendable {
             if (themeChanged && self.preferences.followSystemTheme) || scaleChanged {
                 self.applyThemeAndAppearance()
             }
+            self.pollExternalChangesIfNeeded()
             self.scheduleNextSystemThemeCheck()
+        }
+    }
+
+    private func pollExternalChangesIfNeeded() {
+        guard !isExternalChangePollInFlight, let eng = engine else { return }
+        let sinceSeq = lastObservedChangeSeq
+        isExternalChangePollInFlight = true
+        Task {
+            do {
+                if sinceSeq == 0 {
+                    let latest = try await eng.reader.latestChangeSeq()
+                    onGTKMain { [weak self = self] in
+                        self?.lastObservedChangeSeq = latest
+                        self?.isExternalChangePollInFlight = false
+                    }
+                    return
+                }
+                let changes = try await eng.reader.fetchExternalChanges(
+                    afterSeq: sinceSeq,
+                    excludingOrigin: "linux-app"
+                )
+                let nextSeq = changes.map(\.seq).max() ?? sinceSeq
+                let changedNoteIDs = Set(changes.filter { $0.entity == "note" }.map(\.entityID))
+                let hadChanges = !changes.isEmpty
+                onGTKMain { [weak self = self] in
+                    guard let self else { return }
+                    self.lastObservedChangeSeq = nextSeq
+                    self.isExternalChangePollInFlight = false
+                    guard hadChanges else { return }
+                    let activeID = self.activeNote?.id
+                    self.refreshLibrary(selectNoteID: activeID)
+                    if let activeID, changedNoteIDs.contains(activeID) {
+                        self.openNote(id: activeID, focusEditor: false)
+                    }
+                    if self.preferences.isActiveSyncConfigured {
+                        self.scheduleDebouncedSync()
+                    }
+                }
+            } catch {
+                onGTKMain { [weak self = self] in
+                    self?.isExternalChangePollInFlight = false
+                }
+            }
         }
     }
 
@@ -1409,6 +1455,7 @@ final class EngramLinuxApplication: @unchecked Sendable {
             hasVault: hasConfiguredVault,
             vaultHint: vaultHint,
             lastSyncSummary: lastSyncSummary,
+            dataDirectory: engine.dataDirectory,
             initialPage: initialPage,
             onUpdatePreferences: { [weak self] updated in
                 guard let self else { return }
@@ -1453,7 +1500,8 @@ final class EngramLinuxApplication: @unchecked Sendable {
             },
             onCreateBackup: { [weak self] path in self?.performBackup(path: path) },
             onRestoreBackup: { [weak self] path in self?.performRestore(path: path) },
-            onImportFolder: { [weak self] path in self?.performImportFolder(path: path) }
+            onImportFolder: { [weak self] path in self?.performImportFolder(path: path) },
+            onShowToast: { [weak self] msg in self?.showToast(msg) }
         )
     }
 

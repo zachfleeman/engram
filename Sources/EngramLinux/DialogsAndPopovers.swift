@@ -48,6 +48,7 @@ enum EngramDialogs {
         hasVault: Bool,
         vaultHint: String?,
         lastSyncSummary: String,
+        dataDirectory: URL,
         initialPage: String? = nil,
         onUpdatePreferences: @escaping (LinuxPreferences) -> Void,
         onSignInICloud: @escaping (LinuxPreferences, @escaping @Sendable (Bool, String) -> Void) -> Void,
@@ -58,7 +59,8 @@ enum EngramDialogs {
         onLockAllNotes: @escaping () -> Void,
         onCreateBackup: @escaping (String) -> Void,
         onRestoreBackup: @escaping (String) -> Void,
-        onImportFolder: @escaping (String) -> Void
+        onImportFolder: @escaping (String) -> Void,
+        onShowToast: @escaping (String) -> Void = { _ in }
     ) {
         var prefs = preferences
         let dialog = adw_preferences_dialog_new()!
@@ -642,7 +644,130 @@ enum EngramDialogs {
 
         adw_preferences_dialog_add(engram_as_adw_preferences_dialog(dialog), engram_as_adw_preferences_page(syncPage))
 
-        // ===== PAGE 4: SECURITY =====
+        // ===== PAGE 4: AGENTS & MCP =====
+        let agentsPage = adw_preferences_page_new()!
+        adw_preferences_page_set_name(engram_as_adw_preferences_page(agentsPage), "agents")
+        adw_preferences_page_set_title(engram_as_adw_preferences_page(agentsPage), "Agents")
+        adw_preferences_page_set_icon_name(engram_as_adw_preferences_page(agentsPage), "engram-agents-symbolic")
+
+        let mcpGroup = adw_preferences_group_new()!
+        adw_preferences_group_set_title(engram_as_adw_preferences_group(mcpGroup), "Model Context Protocol (MCP)")
+        adw_preferences_group_set_description(
+            engram_as_adw_preferences_group(mcpGroup),
+            "Read-only by default. Locked notes are strictly excluded, agent writes automatically save a version-history snapshot, and changes sync while Engram is running."
+        )
+
+        let cliPath = MCPClientConfigGenerator.defaultCLIPath()
+        let binaryRow = adw_action_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(binaryRow), "Server Binary")
+        adw_action_row_set_subtitle(engram_as_adw_action_row(binaryRow), escapePango(cliPath))
+
+        let allowWritesRow = adw_switch_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(allowWritesRow), "Allow agents to create &amp; edit notes")
+        adw_action_row_set_subtitle(engram_as_adw_action_row(allowWritesRow), "Adds --allow-writes to generated setup snippets")
+        adw_switch_row_set_active(engram_as_adw_switch_row(allowWritesRow), 0)
+
+        let onlyTagsRow = adw_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(onlyTagsRow), "Only allow tags (comma-separated, optional)")
+
+        let excludeTagsRow = adw_entry_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(excludeTagsRow), "Exclude tags (comma-separated, optional)")
+
+        let clients = MCPClientKind.allCases
+        let clientList = engram_string_list_new_empty()!
+        for c in clients { gtk_string_list_append(clientList, c.displayName) }
+        let clientRow = adw_combo_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(clientRow), "Agent Client")
+        adw_combo_row_set_model(engram_as_adw_combo_row(clientRow), engram_as_list_model(rawPtr(clientList)))
+        adw_combo_row_set_selected(engram_as_adw_combo_row(clientRow), 0)
+
+        let copyRow = adw_action_row_new()!
+        adw_preferences_row_set_title(engram_as_adw_preferences_row(copyRow), "Setup Configuration")
+        let copyBtn = gtk_button_new_with_label("Copy")!
+        gtk_widget_set_valign(copyBtn, GTK_ALIGN_CENTER)
+        gtk_widget_add_css_class(copyBtn, "suggested-action")
+        adw_action_row_add_suffix(engram_as_adw_action_row(copyRow), copyBtn)
+
+        func currentMCPSnippet() -> (MCPClientKind, String) {
+            let idx = Int(adw_combo_row_get_selected(engram_as_adw_combo_row(clientRow)))
+            let kind = (idx >= 0 && idx < clients.count) ? clients[idx] : .claudeCode
+            let allowW = adw_switch_row_get_active(engram_as_adw_switch_row(allowWritesRow)) != 0
+            let onlyRaw = gtk_editable_get_text(engram_as_editable(onlyTagsRow)).map { String(cString: $0) } ?? ""
+            let exclRaw = gtk_editable_get_text(engram_as_editable(excludeTagsRow)).map { String(cString: $0) } ?? ""
+            let opts = MCPClientConfigGenerator.Options(
+                cliPath: cliPath,
+                allowWrites: allowW,
+                onlyTags: onlyRaw.split(separator: ",").map(String.init),
+                excludeTags: exclRaw.split(separator: ",").map(String.init)
+            )
+            return (kind, MCPClientConfigGenerator.snippet(for: kind, options: opts))
+        }
+
+        func refreshMCPPreview() {
+            let (kind, snippet) = currentMCPSnippet()
+            let oneLine = snippet.replacingOccurrences(of: "\n", with: " ")
+            let clipped = oneLine.count > 120 ? String(oneLine.prefix(117)) + "…" : oneLine
+            adw_action_row_set_subtitle(engram_as_adw_action_row(copyRow), escapePango(clipped))
+            let isCmd = (kind == .claudeCode || kind == .codex)
+            gtk_button_set_label(engram_as_button(copyBtn), isCmd ? "Copy Command" : "Copy JSON")
+        }
+
+        refreshMCPPreview()
+        connectNotify(clientRow, property: "selected") { refreshMCPPreview() }
+        connectNotify(allowWritesRow, property: "active") { refreshMCPPreview() }
+        connectNotify(onlyTagsRow, property: "text") { refreshMCPPreview() }
+        connectNotify(excludeTagsRow, property: "text") { refreshMCPPreview() }
+        connectVoid(copyBtn, signal: "clicked") {
+            let (kind, snippet) = currentMCPSnippet()
+            engram_clipboard_set_text(parent, snippet)
+            onShowToast("Copied \(kind.displayName) MCP config")
+        }
+
+        adw_preferences_group_add(engram_as_adw_preferences_group(mcpGroup), binaryRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(mcpGroup), allowWritesRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(mcpGroup), onlyTagsRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(mcpGroup), excludeTagsRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(mcpGroup), clientRow)
+        adw_preferences_group_add(engram_as_adw_preferences_group(mcpGroup), copyRow)
+        adw_preferences_page_add(engram_as_adw_preferences_page(agentsPage), engram_as_adw_preferences_group(mcpGroup))
+
+        let activityGroup = adw_preferences_group_new()!
+        adw_preferences_group_set_title(engram_as_adw_preferences_group(activityGroup), "Recent Agent Activity")
+        let recentEntries = MCPActivityLog.readRecent(in: dataDirectory, limit: 10)
+        if recentEntries.isEmpty {
+            let emptyRow = adw_action_row_new()!
+            adw_preferences_row_set_title(engram_as_adw_preferences_row(emptyRow), "No agent activity recorded yet")
+            adw_action_row_set_subtitle(engram_as_adw_action_row(emptyRow), "Connect Claude Code, Codex, Cursor, or Antigravity using the configuration above")
+            adw_preferences_group_add(engram_as_adw_preferences_group(activityGroup), emptyRow)
+        } else {
+            for entry in recentEntries {
+                let row = adw_action_row_new()!
+                let kindLabel = entry.isWrite ? "Write" : "Read"
+                adw_preferences_row_set_title(
+                    engram_as_adw_preferences_row(row),
+                    escapePango("\(entry.tool) · \(entry.clientName) (\(kindLabel))")
+                )
+                let subParts = [entry.noteTitle, RelativeDateFormatter.shortRelative(entry.timestampMs)]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                adw_action_row_set_subtitle(engram_as_adw_action_row(row), escapePango(subParts.joined(separator: " · ")))
+                adw_preferences_group_add(engram_as_adw_preferences_group(activityGroup), row)
+            }
+            let clearRow = adw_action_row_new()!
+            adw_preferences_row_set_title(engram_as_adw_preferences_row(clearRow), "Clear Activity Log")
+            let clearBtn = gtk_button_new_with_label("Clear")!
+            gtk_widget_set_valign(clearBtn, GTK_ALIGN_CENTER)
+            connectVoid(clearBtn, signal: "clicked") {
+                MCPActivityLog.clear(in: dataDirectory)
+                onShowToast("Cleared agent activity log")
+            }
+            adw_action_row_add_suffix(engram_as_adw_action_row(clearRow), clearBtn)
+            adw_preferences_group_add(engram_as_adw_preferences_group(activityGroup), clearRow)
+        }
+        adw_preferences_page_add(engram_as_adw_preferences_page(agentsPage), engram_as_adw_preferences_group(activityGroup))
+        adw_preferences_dialog_add(engram_as_adw_preferences_dialog(dialog), engram_as_adw_preferences_page(agentsPage))
+
+        // ===== PAGE 5: SECURITY =====
         let securityPage = adw_preferences_page_new()!
         adw_preferences_page_set_name(engram_as_adw_preferences_page(securityPage), "security")
         adw_preferences_page_set_title(engram_as_adw_preferences_page(securityPage), "Security")
@@ -786,6 +911,12 @@ enum EngramDialogs {
             adw_preferences_dialog_set_visible_page_name(engram_as_adw_preferences_dialog(dialog), initialPage)
         }
         adw_dialog_present(dialog, parent)
+    }
+
+    private static func escapePango(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
     }
 
     // MARK: - Apple ID Web Auth Sheet (Direct CloudKit Web Services)

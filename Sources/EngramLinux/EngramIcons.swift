@@ -126,5 +126,9 @@ enum EngramIcons {
         // circle.lefthalf.filled — crisp Apple Appearance icon
         "engram-appearance-symbolic":
             "M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13Zm0 1.3a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 8 2.8Zm0 .7a4.5 4.5 0 0 0 0 9V3.5Z",
+
+        // sparkles — crisp monochrome four-point star matching Apple SF Symbols
+        "engram-agents-symbolic":
+            "M6.5 1.5c.3 2.5 1.5 3.7 4 4-2.5.3-3.7 1.5-4 4-.3-2.5-1.5-3.7-4-4 2.5-.3 3.7-1.5 4-4Zm5.5 7.5c.2 1.3.9 2 2.2 2.2-1.3.2-2 .9-2.2 2.2-.2-1.3-.9-2-2.2-2.2 1.3-.2 2-.9 2.2-2.2Z",
     ]
 }

@@ -895,21 +895,12 @@ private struct EngramMenuCommands: Commands {
 
         CommandGroup(after: .help) {
             Button("Copy MCP Server Configuration") {
-                let cliPath = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/engram-cli").path
-                let mcpConfig = """
-                {
-                  "mcpServers": {
-                    "engram": {
-                      "command": "\(cliPath)",
-                      "args": ["mcp-server"]
-                    }
-                  }
-                }
-                """
+                let opts = MCPClientConfigGenerator.Options(cliPath: MCPClientConfigGenerator.defaultCLIPath())
+                let mcpConfig = MCPClientConfigGenerator.snippet(for: .claudeDesktop, options: opts)
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.setString(mcpConfig, forType: .string)
-                store.showToast("Copied MCP configuration")
+                store.showToast("Copied MCP configuration (read-only)")
             }
         }
     }

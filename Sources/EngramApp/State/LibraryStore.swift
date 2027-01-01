@@ -111,6 +111,8 @@ public final class LibraryStore {
 
     // Selection
     public var selectedNoteIDs: Set<String> = []
+    /// Notes recently created or edited by an external MCP agent (cleared once opened).
+    public var agentModifiedNoteIDs: Set<String> = []
 
     // Encryption Session (in-memory only while unlocked!)
     public var unlockedKeyring: [String: SymmetricKey] = [:]
@@ -163,6 +165,9 @@ public final class LibraryStore {
     @ObservationIgnored private var webDAVDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var isWebDAVSyncing = false
     @ObservationIgnored private nonisolated(unsafe) var autoLockTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var externalChangePollTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var externalChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastObservedChangeSeq: Int64 = 0
     @ObservationIgnored private nonisolated(unsafe) var terminateObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private nonisolated(unsafe) var appObservers: [NSObjectProtocol] = []
@@ -292,6 +297,12 @@ public final class LibraryStore {
 
     deinit {
         autoLockTask?.cancel()
+        externalChangePollTask?.cancel()
+        #if os(macOS)
+        if let externalChangeObserver {
+            DistributedNotificationCenter.default().removeObserver(externalChangeObserver)
+        }
+        #endif
         if let terminateObserver {
             NotificationCenter.default.removeObserver(terminateObserver)
         }
@@ -387,8 +398,98 @@ public final class LibraryStore {
                     }
                 }
             }
+
+            // Observe cross-process CLI / MCP SQLite writes for instant live refresh & iCloud/sync push
+            await startExternalChangeMonitoring()
         } catch {
             errorMessage = "Couldn't load library."
+        }
+    }
+
+    private func startExternalChangeMonitoring() async {
+        lastObservedChangeSeq = (try? await engine.reader.latestChangeSeq()) ?? 0
+
+        #if os(macOS)
+        if externalChangeObserver == nil {
+            externalChangeObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name(MCPCrossProcessSignal.notificationName),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.pollExternalChanges()
+                }
+            }
+        }
+        externalChangePollTask?.cancel()
+        externalChangePollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self else { break }
+                await self.pollExternalChanges()
+            }
+        }
+        #endif
+    }
+
+    /// Reads cross-process SQLite `change_log` entries written by `engram-cli` / MCP agents,
+    /// refreshes open editors & note lists, marks agent-modified badges, and triggers immediate sync.
+    public func pollExternalChanges() async {
+        do {
+            let changes = try await engine.reader.fetchExternalChanges(
+                afterSeq: lastObservedChangeSeq,
+                excludingOrigin: "app"
+            )
+            guard !changes.isEmpty else { return }
+            if let maxSeq = changes.map(\.seq).max() {
+                lastObservedChangeSeq = maxSeq
+            }
+
+            var changedNoteIDs = Set<String>()
+            var deletedNoteIDs = Set<String>()
+            var mcpNoteIDs = Set<String>()
+            var tagsChanged = false
+
+            for change in changes {
+                switch change.entity {
+                case "note":
+                    if let note = try? await engine.reader.fetchNote(id: change.entityID), !note.deleted {
+                        changedNoteIDs.insert(change.entityID)
+                        if change.origin == "mcp" {
+                            mcpNoteIDs.insert(change.entityID)
+                        }
+                    } else {
+                        deletedNoteIDs.insert(change.entityID)
+                    }
+                case "tag":
+                    tagsChanged = true
+                default:
+                    break
+                }
+            }
+
+            if !mcpNoteIDs.isEmpty {
+                for id in mcpNoteIDs where activeNote?.id != id {
+                    agentModifiedNoteIDs.insert(id)
+                }
+            }
+
+            if !changedNoteIDs.isEmpty {
+                engine.emit(.notesChanged(changedNoteIDs))
+                for id in changedNoteIDs {
+                    notifyNoteSaved(id)
+                }
+            }
+            for id in deletedNoteIDs {
+                agentModifiedNoteIDs.remove(id)
+                engine.emit(.noteDeleted(id))
+                notifyNoteDeleted(id)
+            }
+            if tagsChanged {
+                engine.emit(.tagsChanged)
+            }
+        } catch {
+            // Transient SQLite busy during external write; next poll catches up cleanly.
         }
     }
 
@@ -510,6 +611,7 @@ public final class LibraryStore {
     // MARK: - Note Selection, Split Pane & Detached Windows
 
     public func selectNote(id: String, recordHistory: Bool = true, extendSelection: Bool = false) async {
+        agentModifiedNoteIDs.remove(id)
         if extendSelection {
             if selectedNoteIDs.contains(id) {
                 selectedNoteIDs.remove(id)

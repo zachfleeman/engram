@@ -1959,6 +1959,50 @@ public final class DatabaseReader: @unchecked Sendable {
             }
         }
     }
+    /// Returns the current monotonic `notes.revision` for optimistic concurrency guards.
+    public func fetchNoteRevision(id: String) async throws -> Int64? {
+        try await executeRead { conn in
+            try conn.queryOne(
+                "SELECT revision FROM notes WHERE id = ? AND deleted = 0;",
+                bindings: [.text(id)]
+            ) { $0.int64(0) }
+        }
+    }
+
+    /// Returns the highest monotonic `change_log.seq` currently persisted in SQLite.
+    public func latestChangeSeq() async throws -> Int64 {
+        try await executeRead { conn in
+            try conn.queryOne("SELECT COALESCE(MAX(seq), 0) FROM change_log;") { $0.int64(0) } ?? 0
+        }
+    }
+
+    /// Reads cross-process mutations (e.g., from `origin = "mcp"` or `"cli"`) newer than `afterSeq`.
+    public func fetchExternalChanges(
+        afterSeq: Int64,
+        excludingOrigin: String,
+        limit: Int = 200
+    ) async throws -> [ExternalChangeRecord] {
+        try await executeRead { conn in
+            try conn.query(
+                """
+                SELECT seq, entity, entity_id, origin, created_at
+                FROM change_log
+                WHERE seq > ? AND origin != ?
+                ORDER BY seq ASC
+                LIMIT ?;
+                """,
+                bindings: [.int(afterSeq), .text(excludingOrigin), .int(limit)]
+            ) { row in
+                ExternalChangeRecord(
+                    seq: row.int64(0),
+                    entity: row.string(1),
+                    entityID: row.string(2),
+                    origin: row.string(3),
+                    createdAt: row.int64(4)
+                )
+            }
+        }
+    }
 }
 
 /// Top-level facade combining `DatabaseWriter` (serialized writes), `DatabaseReader` (concurrent WAL reads),

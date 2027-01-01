@@ -99,7 +99,22 @@ Set your Apple Developer `DEVELOPMENT_TEAM` in [project.yml](project.yml) (and [
 
 Both schemes configure CloudKit (`iCloud.com.zfleeman.engram`), silent push notifications (`aps-environment`), and App Groups automatically via Xcode automatic signing.
 
-### MCP Server Configuration (Claude / Cursor)
+### Connecting AI Agents (MCP Server)
+Engram ships a full native **Model Context Protocol (MCP)** server inside `engram-cli` — read-only by default, with strict locked-note isolation, tag scoping (`--only-tags` / `--exclude-tags`), line-level anchors (`engram://note/<id>#L1-L40`), surgical `patch_note` editing with automatic version-history snapshots, knowledge-graph backlinks, todos, frontmatter properties, templates, MCP resources (`skill://engram/SKILL.md`), prompts, and live cross-process app + iCloud sync while Engram is running.
+
+Configure and copy client snippets directly from **Settings → Agents** (macOS & Linux), or generate them from the CLI:
+```bash
+# Claude Code (read-only by default; add --allow-writes to permit edits)
+engram-cli mcp-config --client claude-code
+
+# Codex CLI
+engram-cli mcp-config --client codex --allow-writes --only-tags work
+
+# Claude Desktop / Cursor / Antigravity JSON
+engram-cli mcp-config --client claude-desktop
+```
+
+Manual JSON configuration:
 ```json
 {
   "mcpServers": {

@@ -20,8 +20,27 @@ struct EngramCLIMain {
             return
         }
 
+        if command == "mcp-config" {
+            let rest = Array(args.dropFirst())
+            let allowWrites = rest.contains("--allow-writes")
+            let onlyTags = optionValue("--only-tags", in: rest)?.split(separator: ",").map(String.init) ?? []
+            let excludeTags = optionValue("--exclude-tags", in: rest)?.split(separator: ",").map(String.init) ?? []
+            let clientRaw = optionValue("--client", in: rest)?.lowercased() ?? "claude-desktop"
+            let client = MCPClientKind(rawValue: clientRaw) ?? .claudeDesktop
+            let cliPath = optionValue("--cli-path", in: rest) ?? MCPClientConfigGenerator.defaultCLIPath()
+            let opts = MCPClientConfigGenerator.Options(
+                cliPath: cliPath,
+                allowWrites: allowWrites,
+                onlyTags: onlyTags,
+                excludeTags: excludeTags
+            )
+            print(MCPClientConfigGenerator.snippet(for: client, options: opts))
+            return
+        }
+
         do {
-            let engine = try EngramEngine(dataDirectory: EngramEngine.defaultDataDirectory(), origin: "cli", runMigrations: true)
+            let origin = (command == "mcp" || command == "mcp-server") ? "mcp" : "cli"
+            let engine = try EngramEngine(dataDirectory: EngramEngine.defaultDataDirectory(), origin: origin, runMigrations: true)
             let rest = Array(args.dropFirst())
 
             switch command {
@@ -29,7 +48,18 @@ struct EngramCLIMain {
                 let allowWrites = rest.contains("--allow-writes")
                 let onlyTags = optionValue("--only-tags", in: rest)?.split(separator: ",").map(String.init) ?? []
                 let excludeTags = optionValue("--exclude-tags", in: rest)?.split(separator: ",").map(String.init) ?? []
-                let server = MCPServer(engine: engine, options: .init(allowWrites: allowWrites, onlyTags: onlyTags, excludeTags: excludeTags))
+                let dailyFmt = optionValue("--daily-format", in: rest) ?? "yyyy-MM-dd"
+                let dailyTag = optionValue("--daily-tag", in: rest) ?? "daily"
+                let server = MCPServer(
+                    engine: engine,
+                    options: .init(
+                        allowWrites: allowWrites,
+                        onlyTags: onlyTags,
+                        excludeTags: excludeTags,
+                        dailyNoteDateFormat: dailyFmt,
+                        dailyNoteTag: dailyTag
+                    )
+                )
                 await server.runStdioLoop()
 
             case "search":
@@ -63,6 +93,7 @@ struct EngramCLIMain {
                     body = "# \(title)\n\n" + body
                 }
                 let created = try await engine.writer.createNote(body: body, initialTag: tag)
+                MCPCrossProcessSignal.notifyDatabaseChanged()
                 print(created.id)
 
             case "append", "prepend":
@@ -75,6 +106,7 @@ struct EngramCLIMain {
                 }
                 let updated = (command == "prepend") ? (chunk + "\n" + note.body) : (note.body + "\n" + chunk)
                 _ = try await engine.writer.updateNoteBody(id: note.id, body: updated)
+                MCPCrossProcessSignal.notifyDatabaseChanged()
                 print("Updated \(note.id)")
 
             case "tags":
@@ -99,16 +131,19 @@ struct EngramCLIMain {
                 case "restore": try await engine.writer.setTrashed(id: note.id, trashed: false)
                 default: break
                 }
+                MCPCrossProcessSignal.notifyDatabaseChanged()
                 print("OK \(note.id)")
 
             case "rename-tag":
                 guard rest.count >= 2 else { throw EngramError.invalidQuery("Usage: engram-cli rename-tag <old> <new>") }
                 let updated = try await engine.writer.renameTag(from: rest[0], to: rest[1])
+                MCPCrossProcessSignal.notifyDatabaseChanged()
                 print("Updated \(updated.count) note(s)")
 
             case "delete-tag":
                 guard let tag = rest.first else { throw EngramError.invalidQuery("Usage: engram-cli delete-tag <tag>") }
                 let updated = try await engine.writer.deleteTag(tag)
+                MCPCrossProcessSignal.notifyDatabaseChanged()
                 print("Removed #\(tag) from \(updated.count) note(s)")
 
             case "import":
@@ -325,6 +360,7 @@ struct EngramCLIMain {
           backup <file.engrambk> | restore <file.engrambk>
           sync [folder]
           mcp-server [--allow-writes] [--only-tags a,b] [--exclude-tags c,d]
+          mcp-config [--client claude-code|codex|claude-desktop|cursor|antigravity|vscode] [--allow-writes] [--only-tags a,b] [--exclude-tags c,d]
         """)
     }
 }

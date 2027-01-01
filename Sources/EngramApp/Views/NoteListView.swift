@@ -221,6 +221,7 @@ struct NoteListView: View {
                                 showTags: store.preferences.showTagsInList,
                                 isSelected: selected,
                                 isHovered: hovered && !selected,
+                                isAgentModified: store.agentModifiedNoteIDs.contains(summary.id),
                                 showSeparator: !selected && !hovered && !nextSelectedOrHovered,
                                 density: store.preferences.listDensity,
                                 theme: theme
@@ -390,6 +391,7 @@ private struct NoteRowCard: View {
     let showTags: Bool
     let isSelected: Bool
     let isHovered: Bool
+    let isAgentModified: Bool
     let showSeparator: Bool
     let density: NoteListDensity
     let theme: EngramTheme
@@ -413,6 +415,12 @@ private struct NoteRowCard: View {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 9.5))
                             .foregroundStyle(theme.dimTextColor.opacity(0.7))
+                    }
+                    if isAgentModified {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.accentColor)
+                            .help("Updated by an external MCP agent")
                     }
 
                     Text(summary.displayTitle)

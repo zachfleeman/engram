@@ -317,4 +317,13 @@ public extension DatabaseReader {
             ) { $0.string(0) }
         }
     }
+
+    func fetchBlobOCRText(blobHash: String) async throws -> String? {
+        try await executeRead { conn in
+            try conn.queryOne(
+                "SELECT extracted_text FROM blob_text WHERE blob_hash = ?;",
+                bindings: [.text(blobHash)]
+            ) { $0.string(0) }
+        }
+    }
 }
